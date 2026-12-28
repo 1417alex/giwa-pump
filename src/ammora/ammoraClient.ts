@@ -585,4 +585,141 @@ export async function quoteAndPlanTrade(params: {
           recipient: params.trader,
           curveAddress: curveAddr,
           amountIn: amountInRaw,
-          value: params.side === 'buy' ? amountIn
+          value: params.side === 'buy' ? amountInRaw : 0n,
+        });
+        planFields = extractTxFields(
+          built,
+          curveAddr,
+          params.side === 'buy' ? amountInRaw : 0n
+        );
+        if (planFields) {
+          sourceMode = fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build';
+          break;
+        }
+      }
+    }
+  }
+
+  if (!planFields) {
+    throw new Error('SDK trade planner did not return a valid transaction payload.');
+  }
+
+  const minOut =
+    (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+  return {
+    quotedOut: formatUnits(expectedOut, outDecimals),
+    minOut: formatUnits(minOut, outDecimals),
+    plan: {
+      title: `${params.side.toUpperCase()} ${params.amountDecimal} on ALC Curve`,
+      description: `Curve ${curveAddr} · Slippage ${(params.slippageBps / 100).toFixed(2)}%`,
+      ...planFields,
+      expectedFeeBps: params.feeBps,
+      sourceMode,
+    },
+  };
+}
+
+export async function readGraduationView(
+  curveAddress: Address
+): Promise<MigrationViewData> {
+  const curveAddr = curveAddress.trim() as Address;
+  const raw: Record<string, unknown> = {};
+  let progressText = 'Unable to read progress.';
+  let preflightText = 'No preflight data.';
+
+  if (typeof sdkAny.ALCClient === 'function') {
+    const alc = new sdkAny.ALCClient({
+      publicClient,
+      chainId: GIWA_CHAIN_ID,
+      curveAddress: curveAddr,
+    });
+    if (typeof alc.getMigrationProgress === 'function') {
+      const progress = await alc.getMigrationProgress(curveAddr);
+      raw.progress = progress;
+      progressText = JSON.stringify(progress, (_, v) =>
+        typeof v === 'bigint' ? v.toString() : v
+      );
+    }
+    if (typeof alc.getMigrationPreflight === 'function') {
+      const preflight = await alc.getMigrationPreflight(curveAddr);
+      raw.preflight = preflight;
+      preflightText = JSON.stringify(preflight, (_, v) =>
+        typeof v === 'bigint' ? v.toString() : v
+      );
+    }
+  }
+
+  return { progressText, preflightText, raw };
+}
+
+export async function planGraduationTx(params: {
+  caller: Address;
+  curveAddress: Address;
+  feeBps: number;
+}): Promise<TxPlan> {
+  const curveAddr = params.curveAddress.trim() as Address;
+  const blockNumber = await publicClient.getBlockNumber();
+
+  for (const fnName of [
+    'planMigrateAtBlock',
+    'buildGraduateALCSegmentedLaunchToV3',
+    'buildGraduateALCSegmentedV3Launch',
+  ]) {
+    if (typeof sdkAny[fnName] === 'function') {
+      const built = await sdkAny[fnName]({
+        publicClient,
+        chainId: GIWA_CHAIN_ID,
+        curveAddress: curveAddr,
+        caller: params.caller,
+        blockNumber,
+      });
+      const extracted = extractTxFields(built, curveAddr, 0n);
+      if (extracted) {
+        return {
+          title: 'Graduate ALC Curve to Pool',
+          description: `SDK ${fnName} · Block #${blockNumber.toString()}`,
+          ...extracted,
+          expectedFeeBps: params.feeBps,
+          sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
+        };
+      }
+    }
+  }
+
+  throw new Error('SDK graduation planner did not return a valid transaction payload.');
+}
+
+export async function executeConfirmedTx(
+  account: Address,
+  plan: TxPlan,
+  options?: { skipSimulation?: boolean }
+): Promise<{ hash: Hash; status: 'success' | 'reverted' }> {
+  if (plan.to === ZERO_ADDRESS) {
+    throw new Error('Target contract address is zero.');
+  }
+
+  if (!options?.skipSimulation) {
+    await publicClient.call({
+      account,
+      to: plan.to,
+      data: plan.data,
+      value: plan.value,
+    });
+  }
+
+  const walletClient = getWalletClient();
+  const hash = await walletClient.sendTransaction({
+    account,
+    chain: giwaSepolia,
+    to: plan.to,
+    data: plan.data,
+    value: plan.value,
+  });
+
+  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  return { hash, status: receipt.status };
+}
+
+export function formatEthBalance(wei: bigint): string {
+  return Number(formatEther(wei)).toFixed(5);
+}
