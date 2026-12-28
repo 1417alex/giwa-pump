@@ -5,6 +5,7 @@ import {
   formatEther,
   formatUnits,
   http,
+  parseEther,
   parseUnits,
   type Address,
   type Hash,
@@ -29,6 +30,7 @@ export interface TxPlan {
   value: bigint;
   expectedFeeBps: number;
   sourceMode: 'sdk-plan' | 'sdk-build' | 'fallback';
+  feeSource: string;
 }
 
 export interface DeploymentSummary {
@@ -162,33 +164,34 @@ function toSafeBigInt(val: unknown, fallback = 0n): bigint {
   return fallback;
 }
 
-function extractFeeValue(built: any, txObj: any, fallbackValue = 0n): bigint {
-  const candidates = [
-    txObj?.value,
-    built?.value,
-    built?.poolCreationFee,
-    built?.poolCreationFeeWei,
-    built?.creationFee,
-    built?.creationFeeWei,
-    built?.requiredValue,
-    built?.feeWei,
-    built?.plan?.value,
-    built?.plan?.poolCreationFee,
+function extractFeeValue(built: any, txObj: any): { value: bigint; source: string } | null {
+  const candidates: Array<[string, unknown]> = [
+    ['tx.value', txObj?.value],
+    ['built.value', built?.value],
+    ['built.poolCreationFee', built?.poolCreationFee],
+    ['built.poolCreationFeeWei', built?.poolCreationFeeWei],
+    ['built.creationFee', built?.creationFee],
+    ['built.creationFeeWei', built?.creationFeeWei],
+    ['built.requiredValue', built?.requiredValue],
+    ['built.feeWei', built?.feeWei],
+    ['built.plan.value', built?.plan?.value],
+    ['built.plan.poolCreationFee', built?.plan?.poolCreationFee],
   ];
-  for (const c of candidates) {
+  for (const [source, c] of candidates) {
     if (c !== undefined && c !== null && c !== '') {
       const parsed = toSafeBigInt(c, -1n);
-      if (parsed >= 0n) return parsed;
+      if (parsed >= 0n) return { value: parsed, source };
     }
   }
-  return fallbackValue;
+  return null;
 }
 
 function extractTxFields(
   built: any,
   fallbackTo: Address,
-  fallbackValue = 0n
-): { to: Address; data: Hex; value: bigint } | null {
+  fallbackValue = 0n,
+  fallbackSource = 'none'
+): { to: Address; data: Hex; value: bigint; feeSource: string } | null {
   const txObj =
     built?.tx ?? built?.transaction ?? built?.request ?? built?.plan ?? built ?? {};
   const data = toSafeHex(
@@ -199,8 +202,13 @@ function extractTxFields(
     toSafeAddress(
       txObj?.to ?? built?.to ?? txObj?.target ?? txObj?.contractAddress
     ) || fallbackTo;
-  const value = extractFeeValue(built, txObj, fallbackValue);
-  return { to, data, value };
+  const fee = extractFeeValue(built, txObj);
+  return {
+    to,
+    data,
+    value: fee ? fee.value : fallbackValue,
+    feeSource: fee ? fee.source : fallbackSource,
+  };
 }
 
 function findAddressDeep(
@@ -329,35 +337,53 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
 async function resolvePoolCreationFeeWei(
   alc: any,
   parsedConfigId: bigint,
-  creator: Address
-): Promise<bigint> {
-  let preflightFee = 0n;
+  creator: Address,
+  manualFeeEth: string
+): Promise<{ value: bigint; source: string; warning?: string }> {
+  const manualTrimmed = manualFeeEth.trim();
+  if (manualTrimmed !== '') {
+    const manualWei = parseEther(manualTrimmed);
+    return { value: manualWei, source: 'manual-override' };
+  }
+
+  const errors: string[] = [];
   if (typeof alc?.getLaunchConfigPreflight === 'function') {
     try {
       const pre = await alc.getLaunchConfigPreflight({
         configId: parsedConfigId,
         creator,
       });
-      preflightFee = extractFeeValue(pre, pre, 0n);
-      if (typeof alc?.assertPoolCreationFee === 'function' && preflightFee > 0n) {
-        await alc.assertPoolCreationFee({
-          configId: parsedConfigId,
-          poolCreationFee: preflightFee,
-          value: preflightFee,
-        });
+      const fee = extractFeeValue(pre, pre);
+      if (fee && fee.value > 0n) {
+        return { value: fee.value, source: `preflight.${fee.source}` };
       }
-    } catch {
-      // ignore
+    } catch (e: any) {
+      errors.push(`preflight: ${e?.shortMessage || e?.message || 'err'}`);
     }
   }
-  return preflightFee;
+
+  if (typeof alc?.getConfig === 'function') {
+    try {
+      const cfg = await alc.getConfig(parsedConfigId);
+      const fee = extractFeeValue(cfg, cfg);
+      if (fee && fee.value > 0n) {
+        return { value: fee.value, source: `config.${fee.source}` };
+      }
+    } catch (e: any) {
+      errors.push(`getConfig: ${e?.shortMessage || e?.message || 'err'}`);
+    }
+  }
+
+  return {
+    value: 0n,
+    source: 'sdk-returned-0',
+    warning:
+      errors.length > 0
+        ? `Fee preflight failed (${errors.join('; ')}). Set Pool Creation Fee (ETH) manually.`
+        : 'SDK preflight returned 0 ETH. Set Pool Creation Fee (ETH) manually if factory requires a fee.',
+  };
 }
 
-/**
- * Единый пользовательский сценарий запуска токена:
- * 1) Пробует зарегистрировать конфиг + запустить токен в одном плане (если SDK поддерживает).
- * 2) Иначе пробует запуск по выбранному/первому найденному configId.
- */
 export async function planEasyTokenLaunch(params: {
   creator: Address;
   name: string;
@@ -366,6 +392,7 @@ export async function planEasyTokenLaunch(params: {
   feeBps: number;
   totalSupplyTokens: string;
   graduationTargetEth: string;
+  manualFeeEth: string;
   preferredConfigId?: string;
   deployment: DeploymentSummary;
 }): Promise<TxPlan> {
@@ -394,7 +421,29 @@ export async function planEasyTokenLaunch(params: {
         })
       : null;
 
-  // 1. Пробуем комбинированный план (конфиг + запуск), чтобы новичку не нужен был готовый configId
+  const candidateConfigIds = Array.from(
+    new Set(
+      [
+        params.preferredConfigId?.trim(),
+        params.deployment.configs[0]?.id,
+        '0',
+      ].filter((v): v is string => Boolean(v && /^\d+$/.test(v)))
+    )
+  );
+  const parsedConfigId = BigInt(candidateConfigIds[0] || '0');
+
+  const feeInfo = alc
+    ? await resolvePoolCreationFeeWei(
+        alc,
+        parsedConfigId,
+        params.creator,
+        params.manualFeeEth
+      )
+    : {
+        value: params.manualFeeEth.trim() ? parseEther(params.manualFeeEth.trim()) : 0n,
+        source: 'manual-override',
+      };
+
   const combinedPayload = {
     publicClient,
     chainId: GIWA_CHAIN_ID,
@@ -412,6 +461,8 @@ export async function planEasyTokenLaunch(params: {
     dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
     totalSupply: totalSupplyRaw,
     graduationTarget: graduationTargetRaw,
+    poolCreationFee: feeInfo.value,
+    value: feeInfo.value,
     name: cleanName,
     symbol: cleanSymbol,
     metadataURI: cleanUri,
@@ -424,63 +475,22 @@ export async function planEasyTokenLaunch(params: {
       const extracted = extractTxFields(
         built,
         params.deployment.launchFactoryAddress,
-        0n
+        feeInfo.value,
+        feeInfo.source
       );
       if (extracted) {
         return {
           title: `Create ${cleanName} (${cleanSymbol})`,
-          description: `Auto Config + Launch · Fee ${(params.feeBps / 100).toFixed(2)}%`,
+          description: `Auto Config + Launch · Fee ${formatEther(extracted.value)} ETH (${extracted.feeSource})`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: 'sdk-plan',
         };
       }
     } catch {
-      // fallback to existing config launch
+      // fallback below
     }
   }
-
-  for (const fnName of [
-    'planRegisterConfigAndLaunchAt',
-    'buildRegisterConfigAndCreateAmmoraV4Launch',
-  ]) {
-    if (typeof sdkAny[fnName] === 'function') {
-      try {
-        const built = await sdkAny[fnName](combinedPayload);
-        const extracted = extractTxFields(
-          built,
-          params.deployment.launchFactoryAddress,
-          0n
-        );
-        if (extracted) {
-          return {
-            title: `Create ${cleanName} (${cleanSymbol})`,
-            description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(2)}%`,
-            ...extracted,
-            expectedFeeBps: params.feeBps,
-            sourceMode: 'sdk-plan',
-          };
-        }
-      } catch {
-        // fallback below
-      }
-    }
-  }
-
-  // 2. Фолбэк на запуск по доступному configId
-  const candidateConfigIds = Array.from(
-    new Set(
-      [
-        params.preferredConfigId?.trim(),
-        params.deployment.configs[0]?.id,
-        '0',
-      ].filter((v): v is string => Boolean(v && /^\d+$/.test(v)))
-    )
-  );
-  const parsedConfigId = BigInt(candidateConfigIds[0] || '0');
-  const preflightFee = alc
-    ? await resolvePoolCreationFeeWei(alc, parsedConfigId, params.creator)
-    : 0n;
 
   const launchPayload = {
     publicClient,
@@ -494,15 +504,15 @@ export async function planEasyTokenLaunch(params: {
     tokenDecimals: LAUNCH_TOKEN_DECIMALS,
     decimals: LAUNCH_TOKEN_DECIMALS,
     dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
-    poolCreationFee: preflightFee,
-    value: preflightFee,
+    poolCreationFee: feeInfo.value,
+    value: feeInfo.value,
     launch: {
       name: cleanName,
       symbol: cleanSymbol,
       metadataURI: cleanUri,
       tokenDecimals: LAUNCH_TOKEN_DECIMALS,
       decimals: LAUNCH_TOKEN_DECIMALS,
-      poolCreationFee: preflightFee,
+      poolCreationFee: feeInfo.value,
     },
   };
 
@@ -511,12 +521,13 @@ export async function planEasyTokenLaunch(params: {
     const extracted = extractTxFields(
       built,
       params.deployment.launchFactoryAddress,
-      preflightFee
+      feeInfo.value,
+      feeInfo.source
     );
     if (extracted) {
       return {
         title: `Create ${cleanName} (${cleanSymbol})`,
-        description: `Config #${parsedConfigId.toString()} · Fee ${formatEther(extracted.value)} ETH`,
+        description: `Config #${parsedConfigId.toString()} · Fee ${formatEther(extracted.value)} ETH (${extracted.feeSource})`,
         ...extracted,
         expectedFeeBps: params.feeBps,
         sourceMode: 'sdk-plan',
@@ -537,12 +548,13 @@ export async function planEasyTokenLaunch(params: {
       const extracted = extractTxFields(
         built,
         params.deployment.launchFactoryAddress,
-        preflightFee
+        feeInfo.value,
+        feeInfo.source
       );
       if (extracted) {
         return {
           title: `Create ${cleanName} (${cleanSymbol})`,
-          description: `SDK ${fnName} · Config #${parsedConfigId.toString()}`,
+          description: `SDK ${fnName} · Config #${parsedConfigId.toString()} · Fee ${formatEther(extracted.value)} ETH`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
@@ -570,7 +582,7 @@ export async function quoteAndPlanTrade(params: {
   const amountInRaw = parseUnits(params.amountDecimal || '0', inDecimals);
 
   let expectedOut = 0n;
-  let planFields: { to: Address; data: Hex; value: bigint } | null = null;
+  let planFields: { to: Address; data: Hex; value: bigint; feeSource: string } | null = null;
   let sourceMode: TxPlan['sourceMode'] = 'sdk-plan';
 
   if (typeof sdkAny.ALCClient === 'function') {
@@ -603,7 +615,8 @@ export async function quoteAndPlanTrade(params: {
       planFields = extractTxFields(
         planned,
         curveAddr,
-        params.side === 'buy' ? amountInRaw : 0n
+        params.side === 'buy' ? amountInRaw : 0n,
+        'trade-amount'
       );
     } catch {
       // fallback below
@@ -629,7 +642,8 @@ export async function quoteAndPlanTrade(params: {
         planFields = extractTxFields(
           built,
           curveAddr,
-          params.side === 'buy' ? amountInRaw : 0n
+          params.side === 'buy' ? amountInRaw : 0n,
+          'trade-amount'
         );
         if (planFields) {
           sourceMode = fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build';
@@ -712,7 +726,7 @@ export async function planGraduationTx(params: {
         caller: params.caller,
         blockNumber,
       });
-      const extracted = extractTxFields(built, curveAddr, 0n);
+      const extracted = extractTxFields(built, curveAddr, 0n, 'none');
       if (extracted) {
         return {
           title: 'Graduate ALC Curve to Pool',
