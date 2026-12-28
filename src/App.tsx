@@ -22,6 +22,7 @@ const SUPPORTED_FEE_PRESETS = [1, 1.5, 2];
 type Tab = 'config' | 'launch' | 'trade' | 'graduation';
 
 export default function App() {
+  console.log('AMMORA_SDK_KEYS:', Object.keys(AmmoraSDK));
   const deployment = useMemo(() => inspectAmmoraDeployment(), []);
 
   const [tab, setTab] = useState<Tab>('launch');
