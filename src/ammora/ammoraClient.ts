@@ -72,6 +72,35 @@ export function getWalletClient() {
   });
 }
 
+export function formatErrorDetails(err: any): string {
+  if (!err) return 'Unknown error';
+  const parts: string[] = [];
+  if (err.shortMessage) parts.push(err.shortMessage);
+  if (err.message && err.message !== err.shortMessage) parts.push(err.message);
+  if (err.details) parts.push(`details: ${err.details}`);
+  if (Array.isArray(err.metaMessages) && err.metaMessages.length) {
+    parts.push(`meta: ${err.metaMessages.join(' | ')}`);
+  }
+  const cause = err.cause;
+  if (cause) {
+    if (cause.reason) parts.push(`reason: ${cause.reason}`);
+    if (cause.data) {
+      parts.push(
+        `cause.data: ${
+          typeof cause.data === 'string' ? cause.data : JSON.stringify(cause.data)
+        }`
+      );
+    }
+    if (cause.message && !parts.some((p) => p.includes(cause.message))) {
+      parts.push(`cause: ${cause.message}`);
+    }
+  }
+  if (err.data && !parts.some((p) => p.includes(String(err.data)))) {
+    parts.push(`data: ${typeof err.data === 'string' ? err.data : JSON.stringify(err.data)}`);
+  }
+  return parts.join(' · ');
+}
+
 export async function switchToGiwaSepolia(): Promise<void> {
   const eth = (window as unknown as { ethereum?: any }).ethereum;
   if (!eth) throw new Error('EVM wallet not found.');
@@ -311,9 +340,7 @@ export async function planConfigTx(params: {
     QUOTE_WETH_DECIMALS
   );
 
-  const candidates = ['planCreateAmmoraV4Config', 'buildCreateAmmoraV4Config'];
-
-  for (const fnName of candidates) {
+  for (const fnName of ['planCreateAmmoraV4Config', 'buildCreateAmmoraV4Config']) {
     if (typeof sdkAny[fnName] === 'function') {
       const built = await sdkAny[fnName]({
         publicClient,
@@ -350,9 +377,7 @@ export async function planConfigTx(params: {
     }
   }
 
-  throw new Error(
-    'SDK config planner did not return a valid transaction payload.'
-  );
+  throw new Error('SDK config planner did not return a valid transaction payload.');
 }
 
 async function resolvePoolCreationFeeWei(
@@ -376,7 +401,7 @@ async function resolvePoolCreationFeeWei(
         });
       }
     } catch {
-      // ignore preflight mismatch and fall back to planner value
+      // ignore
     }
   }
   return preflightFee;
@@ -487,9 +512,7 @@ export async function planLaunchTx(params: {
     }
   }
 
-  throw new Error(
-    'SDK launch planner did not return a valid transaction payload.'
-  );
+  throw new Error('SDK launch planner did not return a valid transaction payload.');
 }
 
 export async function quoteAndPlanTrade(params: {
@@ -544,214 +567,22 @@ export async function quoteAndPlanTrade(params: {
         params.side === 'buy' ? amountInRaw : 0n
       );
     } catch {
-      // try standalone builders below
+      // fallback below
     }
   }
 
   if (!planFields) {
-    if (params.side === 'buy') {
-      if (typeof sdkAny.quoteBuyExactIn === 'function') {
-        try {
-          const q = await sdkAny.quoteBuyExactIn({
-            publicClient,
-            curveAddress: curveAddr,
-            amountIn: amountInRaw,
-          });
-          expectedOut = toSafeBigInt(q?.amountOut ?? q, 0n);
-        } catch {
-          // ignore
-        }
-      }
-      const minOut =
-        (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
-      for (const fnName of [
-        'planNativeCurveSwap',
-        'buildNativeALCBuy',
-        'buildBuyExactIn',
-      ]) {
-        if (typeof sdkAny[fnName] === 'function') {
-          const built = await sdkAny[fnName]({
-            publicClient,
-            chainId: GIWA_CHAIN_ID,
-            trader: params.trader,
-            recipient: params.trader,
-            curveAddress: curveAddr,
-            amountIn: amountInRaw,
-            minAmountOut: minOut,
-            value: amountInRaw,
-          });
-          planFields = extractTxFields(built, curveAddr, amountInRaw);
-          if (planFields) {
-            sourceMode = fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build';
-            break;
-          }
-        }
-      }
-    } else {
-      if (typeof sdkAny.quoteSellExactIn === 'function') {
-        try {
-          const q = await sdkAny.quoteSellExactIn({
-            publicClient,
-            curveAddress: curveAddr,
-            amountIn: amountInRaw,
-          });
-          expectedOut = toSafeBigInt(q?.amountOut ?? q, 0n);
-        } catch {
-          // ignore
-        }
-      }
-      const minOut =
-        (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
-      for (const fnName of [
-        'planNativeCurveSwap',
-        'buildALCSellForNative',
-        'buildSellExactIn',
-      ]) {
-        if (typeof sdkAny[fnName] === 'function') {
-          const built = await sdkAny[fnName]({
-            publicClient,
-            chainId: GIWA_CHAIN_ID,
-            trader: params.trader,
-            recipient: params.trader,
-            curveAddress: curveAddr,
-            amountIn: amountInRaw,
-            minAmountOut: minOut,
-          });
-          planFields = extractTxFields(built, curveAddr, 0n);
-          if (planFields) {
-            sourceMode = fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build';
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  if (!planFields) {
-    throw new Error(
-      'SDK trade planner did not return a valid transaction payload.'
-    );
-  }
-
-  const minOut =
-    (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
-  return {
-    quotedOut: formatUnits(expectedOut, outDecimals),
-    minOut: formatUnits(minOut, outDecimals),
-    plan: {
-      title: `${params.side.toUpperCase()} ${params.amountDecimal} on ALC Curve`,
-      description: `Curve ${curveAddr} · Slippage ${(
-        params.slippageBps / 100
-      ).toFixed(2)}%`,
-      ...planFields,
-      expectedFeeBps: params.feeBps,
-      sourceMode,
-    },
-  };
-}
-
-export async function readGraduationView(
-  curveAddress: Address
-): Promise<MigrationViewData> {
-  const curveAddr = curveAddress.trim() as Address;
-  const raw: Record<string, unknown> = {};
-  let progressText = 'Unable to read progress (check curve address).';
-  let preflightText = 'No preflight data.';
-
-  if (typeof sdkAny.ALCClient === 'function') {
-    const alc = new sdkAny.ALCClient({
-      publicClient,
-      chainId: GIWA_CHAIN_ID,
-      curveAddress: curveAddr,
-    });
-    if (typeof alc.getMigrationProgress === 'function') {
-      const progress = await alc.getMigrationProgress(curveAddr);
-      raw.progress = progress;
-      progressText = JSON.stringify(progress, (_, v) =>
-        typeof v === 'bigint' ? v.toString() : v
-      );
-    }
-    if (typeof alc.getMigrationPreflight === 'function') {
-      const preflight = await alc.getMigrationPreflight(curveAddr);
-      raw.preflight = preflight;
-      preflightText = JSON.stringify(preflight, (_, v) =>
-        typeof v === 'bigint' ? v.toString() : v
-      );
-    }
-  }
-
-  return { progressText, preflightText, raw };
-}
-
-export async function planGraduationTx(params: {
-  caller: Address;
-  curveAddress: Address;
-  feeBps: number;
-}): Promise<TxPlan> {
-  const curveAddr = params.curveAddress.trim() as Address;
-  const blockNumber = await publicClient.getBlockNumber();
-
-  for (const fnName of [
-    'planMigrateAtBlock',
-    'buildGraduateALCSegmentedLaunchToV3',
-    'buildGraduateALCSegmentedV3Launch',
-  ]) {
-    if (typeof sdkAny[fnName] === 'function') {
-      const built = await sdkAny[fnName]({
-        publicClient,
-        chainId: GIWA_CHAIN_ID,
-        curveAddress: curveAddr,
-        caller: params.caller,
-        blockNumber,
-      });
-      const extracted = extractTxFields(built, curveAddr, 0n);
-      if (extracted) {
-        return {
-          title: 'Graduate ALC Curve to Pool',
-          description: `SDK ${fnName} · Block #${blockNumber.toString()}`,
-          ...extracted,
-          expectedFeeBps: params.feeBps,
-          sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
-        };
-      }
-    }
-  }
-
-  throw new Error(
-    'SDK graduation planner did not return a valid transaction payload.'
-  );
-}
-
-export async function executeConfirmedTx(
-  account: Address,
-  plan: TxPlan
-): Promise<{ hash: Hash; status: 'success' | 'reverted' }> {
-  if (plan.to === ZERO_ADDRESS) {
-    throw new Error(
-      'Target contract address is zero. Verify GIWA Sepolia pinned catalog.'
-    );
-  }
-
-  await publicClient.call({
-    account,
-    to: plan.to,
-    data: plan.data,
-    value: plan.value,
-  });
-
-  const walletClient = getWalletClient();
-  const hash = await walletClient.sendTransaction({
-    account,
-    chain: giwaSepolia,
-    to: plan.to,
-    data: plan.data,
-    value: plan.value,
-  });
-
-  const receipt = await publicClient.waitForTransactionReceipt({ hash });
-  return { hash, status: receipt.status };
-}
-
-export function formatEthBalance(wei: bigint): string {
-  return Number(formatEther(wei)).toFixed(5);
-}
+    const fnList =
+      params.side === 'buy'
+        ? ['planNativeCurveSwap', 'buildNativeALCBuy', 'buildBuyExactIn']
+        : ['planNativeCurveSwap', 'buildALCSellForNative', 'buildSellExactIn'];
+    for (const fnName of fnList) {
+      if (typeof sdkAny[fnName] === 'function') {
+        const built = await sdkAny[fnName]({
+          publicClient,
+          chainId: GIWA_CHAIN_ID,
+          trader: params.trader,
+          recipient: params.trader,
+          curveAddress: curveAddr,
+          amountIn: amountInRaw,
+          value: params.side === 'buy' ? amountIn
