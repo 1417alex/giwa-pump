@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { type Address } from 'viem';
+import { formatEther, type Address } from 'viem';
 import {
   executeConfirmedTx,
+  formatErrorDetails,
   formatEthBalance,
   loadPinnedDeployment,
   planConfigTx,
@@ -64,9 +65,10 @@ export default function App() {
   const [gradCurveAddress, setGradCurveAddress] = useState('');
   const [gradView, setGradView] = useState<MigrationViewData | null>(null);
 
-  // Preview
+  // Preview & Debug
   const [preview, setPreview] = useState<TxPlan | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [skipSimulation, setSkipSimulation] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [txHash, setTxHash] = useState('');
@@ -78,11 +80,11 @@ export default function App() {
         if (!dep.supportedFeePercents.includes(selectedFee)) {
           setSelectedFee(dep.supportedFeePercents[0] ?? 1.5);
         }
-        if (dep.configs.length > 0 && configId === '0') {
+        if (dep.configs.length > 0) {
           setConfigId(dep.configs[0].id);
         }
       })
-      .catch((e) => setStatus(e?.message || 'Catalog load failed'));
+      .catch((e) => setStatus(formatErrorDetails(e)));
   }, []);
 
   const preferredSupported = useMemo(
@@ -103,7 +105,7 @@ export default function App() {
       setEthBalance(formatEthBalance(bal));
       setStatus(`Connected: ${addr}`);
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Wallet connection failed');
+      setStatus(formatErrorDetails(e));
     } finally {
       setBusy(false);
     }
@@ -118,9 +120,9 @@ export default function App() {
       const plan = await fn();
       setPreview(plan);
       setConfirmed(false);
-      setStatus('Transaction plan ready. Confirm checkbox to sign.');
+      setStatus('Transaction plan ready.');
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Failed to build transaction plan');
+      setStatus(formatErrorDetails(e));
     } finally {
       setBusy(false);
     }
@@ -143,9 +145,9 @@ export default function App() {
       setQuoteInfo({ quoted: res.quotedOut, minOut: res.minOut });
       setPreview(res.plan);
       setConfirmed(false);
-      setStatus('Quote & plan ready. Confirm checkbox to sign.');
+      setStatus('Quote & plan ready.');
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Quote failed');
+      setStatus(formatErrorDetails(e));
     } finally {
       setBusy(false);
     }
@@ -159,7 +161,7 @@ export default function App() {
       setGradView(data);
       setStatus('Graduation state loaded.');
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Failed to load graduation state');
+      setStatus(formatErrorDetails(e));
     } finally {
       setBusy(false);
     }
@@ -169,8 +171,8 @@ export default function App() {
     if (!account || !preview || !confirmed) return;
     try {
       setBusy(true);
-      setStatus('Simulating & sending transaction...');
-      const res = await executeConfirmedTx(account, preview);
+      setStatus(skipSimulation ? 'Sending tx (simulation skipped)...' : 'Simulating & sending tx...');
+      const res = await executeConfirmedTx(account, preview, { skipSimulation });
       setTxHash(res.hash);
       setStatus(`Transaction ${res.status}: ${res.hash}`);
       setPreview(null);
@@ -178,7 +180,7 @@ export default function App() {
       const bal = await publicClient.getBalance({ address: account });
       setEthBalance(formatEthBalance(bal));
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Transaction reverted');
+      setStatus(formatErrorDetails(e));
     } finally {
       setBusy(false);
     }
@@ -213,7 +215,7 @@ export default function App() {
   };
 
   return (
-    <div style={{ maxWidth: 860, margin: '0 auto', padding: 24 }}>
+    <div style={{ maxWidth: 880, margin: '0 auto', padding: 24 }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 26 }}>{PROJECT_NAME}</h1>
@@ -228,7 +230,7 @@ export default function App() {
 
       <div style={card}>
         <div style={{ fontWeight: 600, marginBottom: 8 }}>
-          Operator Fee Policy {preferredSupported ? '✅' : `⚠️ Preferred ${PREFERRED_FEE}% unsupported — choose preset`}
+          Operator Fee Policy {preferredSupported ? '✅' : `⚠️ Preferred ${PREFERRED_FEE}% unsupported`}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
           {deployment.supportedFeePercents.map((f) => (
@@ -250,6 +252,9 @@ export default function App() {
         </div>
         <div style={{ fontSize: 12, color: '#9ca3af' }}>
           Registry: {deployment.registryAddress} · Factory: {deployment.launchFactoryAddress}
+        </div>
+        <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
+          SDK Configs: {deployment.configs.length ? deployment.configs.map((c) => c.label).join(', ') : 'none returned'}
         </div>
       </div>
 
@@ -386,6 +391,7 @@ export default function App() {
             <div><b>Action:</b> {preview.title}</div>
             <div><b>Details:</b> {preview.description}</div>
             <div><b>To:</b> <code>{preview.to}</code></div>
+            <div><b>Value:</b> <code>{formatEther(preview.value)} ETH</code> ({preview.value.toString()} wei)</div>
             <div><b>Mode:</b> {preview.sourceMode}</div>
             <div><b>Expected Fee:</b> {(preview.expectedFeeBps / 100).toFixed(2)}%</div>
             {quoteInfo && (
@@ -399,6 +405,10 @@ export default function App() {
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
             I confirm the quote, fee policy, and transaction plan.
           </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 13, color: '#fbbf24' }}>
+            <input type="checkbox" checked={skipSimulation} onChange={(e) => setSkipSimulation(e.target.checked)} />
+            Debug: skip eth_call simulation before wallet prompt
+          </label>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
             <button style={{ ...btn, opacity: confirmed && !busy ? 1 : 0.5 }} disabled={!confirmed || busy} onClick={handleExecute}>
               {busy ? 'Sending...' : 'Confirm & Sign'}
@@ -410,7 +420,11 @@ export default function App() {
         </div>
       )}
 
-      {status && <div style={{ fontSize: 13, color: '#93c5fd', wordBreak: 'break-all' }}>{status}</div>}
+      {status && (
+        <pre style={{ fontSize: 12, color: '#93c5fd', background: '#0b0f17', padding: 12, borderRadius: 8, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+          {status}
+        </pre>
+      )}
       {txHash && (
         <div style={{ marginTop: 6 }}>
           <a href={`${giwaSepolia.blockExplorers.default.url}/tx/${txHash}`} target="_blank" rel="noreferrer" style={{ color: '#22c55e' }}>
