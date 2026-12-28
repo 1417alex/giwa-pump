@@ -131,19 +131,44 @@ function toSafeBigInt(val: unknown, fallback = 0n): bigint {
   return fallback;
 }
 
+function extractFeeValue(built: any, txObj: any, fallbackValue = 0n): bigint {
+  const candidates = [
+    txObj?.value,
+    built?.value,
+    built?.poolCreationFee,
+    built?.poolCreationFeeWei,
+    built?.creationFee,
+    built?.creationFeeWei,
+    built?.requiredValue,
+    built?.feeWei,
+    built?.plan?.value,
+    built?.plan?.poolCreationFee,
+  ];
+  for (const c of candidates) {
+    if (c !== undefined && c !== null && c !== '') {
+      const parsed = toSafeBigInt(c, -1n);
+      if (parsed >= 0n) return parsed;
+    }
+  }
+  return fallbackValue;
+}
+
 function extractTxFields(
   built: any,
   fallbackTo: Address,
   fallbackValue = 0n
 ): { to: Address; data: Hex; value: bigint } | null {
-  const txObj = built?.tx ?? built?.transaction ?? built?.request ?? built ?? {};
-  const data = toSafeHex(txObj?.data ?? built?.data ?? txObj?.calldata);
+  const txObj =
+    built?.tx ?? built?.transaction ?? built?.request ?? built?.plan ?? built ?? {};
+  const data = toSafeHex(
+    txObj?.data ?? built?.data ?? txObj?.calldata ?? built?.calldata
+  );
   if (!data) return null;
   const to =
     toSafeAddress(
       txObj?.to ?? built?.to ?? txObj?.target ?? txObj?.contractAddress
     ) || fallbackTo;
-  const value = toSafeBigInt(txObj?.value ?? built?.value, fallbackValue);
+  const value = extractFeeValue(built, txObj, fallbackValue);
   return { to, data, value };
 }
 
@@ -316,7 +341,7 @@ export async function planConfigTx(params: {
           title: 'Register Launchpad Config (V4)',
           description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(
             2
-          )}% · Target ${params.graduationTargetEth} WETH`,
+          )}% · Value ${formatEther(extracted.value)} ETH`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
@@ -328,6 +353,33 @@ export async function planConfigTx(params: {
   throw new Error(
     'SDK config planner did not return a valid transaction payload.'
   );
+}
+
+async function resolvePoolCreationFeeWei(
+  alc: any,
+  parsedConfigId: bigint,
+  creator: Address
+): Promise<bigint> {
+  let preflightFee = 0n;
+  if (typeof alc?.getLaunchConfigPreflight === 'function') {
+    try {
+      const pre = await alc.getLaunchConfigPreflight({
+        configId: parsedConfigId,
+        creator,
+      });
+      preflightFee = extractFeeValue(pre, pre, 0n);
+      if (typeof alc?.assertPoolCreationFee === 'function' && preflightFee > 0n) {
+        await alc.assertPoolCreationFee({
+          configId: parsedConfigId,
+          poolCreationFee: preflightFee,
+          value: preflightFee,
+        });
+      }
+    } catch {
+      // ignore preflight mismatch and fall back to planner value
+    }
+  }
+  return preflightFee;
 }
 
 export async function planLaunchTx(params: {
@@ -348,6 +400,20 @@ export async function planLaunchTx(params: {
     params.metadataUri.trim() ||
     `https://ammora.org/metadata/${cleanSymbol.toLowerCase()}.json`;
 
+  const alc =
+    typeof sdkAny.ALCClient === 'function'
+      ? new sdkAny.ALCClient({
+          publicClient,
+          chainId: GIWA_CHAIN_ID,
+          registryAddress: params.deployment.registryAddress,
+          factoryAddress: params.deployment.launchFactoryAddress,
+        })
+      : null;
+
+  const preflightFee = alc
+    ? await resolvePoolCreationFeeWei(alc, parsedConfigId, params.creator)
+    : 0n;
+
   const launchPayload = {
     publicClient,
     chainId: GIWA_CHAIN_ID,
@@ -360,38 +426,35 @@ export async function planLaunchTx(params: {
     tokenDecimals: LAUNCH_TOKEN_DECIMALS,
     decimals: LAUNCH_TOKEN_DECIMALS,
     dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
+    poolCreationFee: preflightFee,
+    value: preflightFee,
     launch: {
       name: cleanName,
       symbol: cleanSymbol,
       metadataURI: cleanUri,
       tokenDecimals: LAUNCH_TOKEN_DECIMALS,
       decimals: LAUNCH_TOKEN_DECIMALS,
+      poolCreationFee: preflightFee,
     },
   };
 
-  if (typeof sdkAny.ALCClient === 'function') {
-    const alc = new sdkAny.ALCClient({
-      publicClient,
-      chainId: GIWA_CHAIN_ID,
-      registryAddress: params.deployment.registryAddress,
-      factoryAddress: params.deployment.launchFactoryAddress,
-    });
-    if (typeof alc.planLaunchWithTokenConfig === 'function') {
-      const built = await alc.planLaunchWithTokenConfig(launchPayload);
-      const extracted = extractTxFields(
-        built,
-        params.deployment.launchFactoryAddress,
-        0n
-      );
-      if (extracted) {
-        return {
-          title: `Launch ${cleanName} (${cleanSymbol})`,
-          description: `ALCClient.planLaunchWithTokenConfig · Config #${parsedConfigId.toString()} · Decimals ${LAUNCH_TOKEN_DECIMALS}`,
-          ...extracted,
-          expectedFeeBps: params.feeBps,
-          sourceMode: 'sdk-plan',
-        };
-      }
+  if (alc && typeof alc.planLaunchWithTokenConfig === 'function') {
+    const built = await alc.planLaunchWithTokenConfig(launchPayload);
+    const extracted = extractTxFields(
+      built,
+      params.deployment.launchFactoryAddress,
+      preflightFee
+    );
+    if (extracted) {
+      return {
+        title: `Launch ${cleanName} (${cleanSymbol})`,
+        description: `ALCClient.planLaunchWithTokenConfig · Config #${parsedConfigId.toString()} · Fee ${formatEther(
+          extracted.value
+        )} ETH`,
+        ...extracted,
+        expectedFeeBps: params.feeBps,
+        sourceMode: 'sdk-plan',
+      };
     }
   }
 
@@ -408,12 +471,14 @@ export async function planLaunchTx(params: {
       const extracted = extractTxFields(
         built,
         params.deployment.launchFactoryAddress,
-        0n
+        preflightFee
       );
       if (extracted) {
         return {
           title: `Launch ${cleanName} (${cleanSymbol})`,
-          description: `SDK ${fnName} · Config #${parsedConfigId.toString()} · Decimals ${LAUNCH_TOKEN_DECIMALS}`,
+          description: `SDK ${fnName} · Config #${parsedConfigId.toString()} · Fee ${formatEther(
+            extracted.value
+          )} ETH`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
@@ -453,18 +518,11 @@ export async function quoteAndPlanTrade(params: {
         chainId: GIWA_CHAIN_ID,
         curveAddress: curveAddr,
       });
-      const quote =
-        params.side === 'buy'
-          ? await alc.quoteExactInput?.({
-              curveAddress: curveAddr,
-              amountIn: amountInRaw,
-              isBuy: true,
-            })
-          : await alc.quoteExactInput?.({
-              curveAddress: curveAddr,
-              amountIn: amountInRaw,
-              isBuy: false,
-            });
+      const quote = await alc.quoteExactInput?.({
+        curveAddress: curveAddr,
+        amountIn: amountInRaw,
+        isBuy: params.side === 'buy',
+      });
       expectedOut = toSafeBigInt(
         quote?.amountOut ?? quote?.outputAmount ?? quote,
         0n
