@@ -96,7 +96,9 @@ export function formatErrorDetails(err: any): string {
     }
   }
   if (err.data && !parts.some((p) => p.includes(String(err.data)))) {
-    parts.push(`data: ${typeof err.data === 'string' ? err.data : JSON.stringify(err.data)}`);
+    parts.push(
+      `data: ${typeof err.data === 'string' ? err.data : JSON.stringify(err.data)}`
+    );
   }
   return parts.join(' · ');
 }
@@ -324,62 +326,6 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
   };
 }
 
-export async function planConfigTx(params: {
-  owner: Address;
-  feeBps: number;
-  totalSupplyTokens: string;
-  graduationTargetEth: string;
-  deployment: DeploymentSummary;
-}): Promise<TxPlan> {
-  const totalSupplyRaw = parseUnits(
-    params.totalSupplyTokens || '1000000000',
-    LAUNCH_TOKEN_DECIMALS
-  );
-  const graduationTargetRaw = parseUnits(
-    params.graduationTargetEth || '2',
-    QUOTE_WETH_DECIMALS
-  );
-
-  for (const fnName of ['planCreateAmmoraV4Config', 'buildCreateAmmoraV4Config']) {
-    if (typeof sdkAny[fnName] === 'function') {
-      const built = await sdkAny[fnName]({
-        publicClient,
-        chainId: GIWA_CHAIN_ID,
-        registry: params.deployment.registryAddress,
-        configRegistry: params.deployment.registryAddress,
-        owner: params.owner,
-        partnerFeeRecipient: params.owner,
-        partnerLpRecipient: params.owner,
-        partnerFeeBps: params.feeBps,
-        ownerFeeBps: params.feeBps,
-        tokenDecimals: LAUNCH_TOKEN_DECIMALS,
-        decimals: LAUNCH_TOKEN_DECIMALS,
-        dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
-        totalSupply: totalSupplyRaw,
-        graduationTarget: graduationTargetRaw,
-      });
-      const extracted = extractTxFields(
-        built,
-        params.deployment.registryAddress,
-        0n
-      );
-      if (extracted) {
-        return {
-          title: 'Register Launchpad Config (V4)',
-          description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(
-            2
-          )}% · Value ${formatEther(extracted.value)} ETH`,
-          ...extracted,
-          expectedFeeBps: params.feeBps,
-          sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
-        };
-      }
-    }
-  }
-
-  throw new Error('SDK config planner did not return a valid transaction payload.');
-}
-
 async function resolvePoolCreationFeeWei(
   alc: any,
   parsedConfigId: bigint,
@@ -407,23 +353,36 @@ async function resolvePoolCreationFeeWei(
   return preflightFee;
 }
 
-export async function planLaunchTx(params: {
+/**
+ * Единый пользовательский сценарий запуска токена:
+ * 1) Пробует зарегистрировать конфиг + запустить токен в одном плане (если SDK поддерживает).
+ * 2) Иначе пробует запуск по выбранному/первому найденному configId.
+ */
+export async function planEasyTokenLaunch(params: {
   creator: Address;
-  configId: string;
   name: string;
   symbol: string;
   metadataUri: string;
   feeBps: number;
+  totalSupplyTokens: string;
+  graduationTargetEth: string;
+  preferredConfigId?: string;
   deployment: DeploymentSummary;
 }): Promise<TxPlan> {
-  const parsedConfigId = /^\d+$/.test(params.configId.trim())
-    ? BigInt(params.configId.trim())
-    : 0n;
   const cleanName = params.name.trim();
   const cleanSymbol = params.symbol.trim().toUpperCase();
   const cleanUri =
     params.metadataUri.trim() ||
     `https://ammora.org/metadata/${cleanSymbol.toLowerCase()}.json`;
+
+  const totalSupplyRaw = parseUnits(
+    params.totalSupplyTokens || '1000000000',
+    LAUNCH_TOKEN_DECIMALS
+  );
+  const graduationTargetRaw = parseUnits(
+    params.graduationTargetEth || '2',
+    QUOTE_WETH_DECIMALS
+  );
 
   const alc =
     typeof sdkAny.ALCClient === 'function'
@@ -435,6 +394,90 @@ export async function planLaunchTx(params: {
         })
       : null;
 
+  // 1. Пробуем комбинированный план (конфиг + запуск), чтобы новичку не нужен был готовый configId
+  const combinedPayload = {
+    publicClient,
+    chainId: GIWA_CHAIN_ID,
+    registry: params.deployment.registryAddress,
+    configRegistry: params.deployment.registryAddress,
+    factory: params.deployment.launchFactoryAddress,
+    owner: params.creator,
+    creator: params.creator,
+    partnerFeeRecipient: params.creator,
+    partnerLpRecipient: params.creator,
+    partnerFeeBps: params.feeBps,
+    ownerFeeBps: params.feeBps,
+    tokenDecimals: LAUNCH_TOKEN_DECIMALS,
+    decimals: LAUNCH_TOKEN_DECIMALS,
+    dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
+    totalSupply: totalSupplyRaw,
+    graduationTarget: graduationTargetRaw,
+    name: cleanName,
+    symbol: cleanSymbol,
+    metadataURI: cleanUri,
+    metadataUri: cleanUri,
+  };
+
+  if (alc && typeof alc.planRegisterConfigAndLaunch === 'function') {
+    try {
+      const built = await alc.planRegisterConfigAndLaunch(combinedPayload);
+      const extracted = extractTxFields(
+        built,
+        params.deployment.launchFactoryAddress,
+        0n
+      );
+      if (extracted) {
+        return {
+          title: `Create ${cleanName} (${cleanSymbol})`,
+          description: `Auto Config + Launch · Fee ${(params.feeBps / 100).toFixed(2)}%`,
+          ...extracted,
+          expectedFeeBps: params.feeBps,
+          sourceMode: 'sdk-plan',
+        };
+      }
+    } catch {
+      // fallback to existing config launch
+    }
+  }
+
+  for (const fnName of [
+    'planRegisterConfigAndLaunchAt',
+    'buildRegisterConfigAndCreateAmmoraV4Launch',
+  ]) {
+    if (typeof sdkAny[fnName] === 'function') {
+      try {
+        const built = await sdkAny[fnName](combinedPayload);
+        const extracted = extractTxFields(
+          built,
+          params.deployment.launchFactoryAddress,
+          0n
+        );
+        if (extracted) {
+          return {
+            title: `Create ${cleanName} (${cleanSymbol})`,
+            description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(2)}%`,
+            ...extracted,
+            expectedFeeBps: params.feeBps,
+            sourceMode: 'sdk-plan',
+          };
+        }
+      } catch {
+        // fallback below
+      }
+    }
+  }
+
+  // 2. Фолбэк на запуск по доступному configId
+  const candidateConfigIds = Array.from(
+    new Set(
+      [
+        params.preferredConfigId?.trim(),
+        params.deployment.configs[0]?.id,
+        '0',
+      ].filter((v): v is string => Boolean(v && /^\d+$/.test(v)))
+    )
+  );
+  const parsedConfigId = BigInt(candidateConfigIds[0] || '0');
   const preflightFee = alc
     ? await resolvePoolCreationFeeWei(alc, parsedConfigId, params.creator)
     : 0n;
@@ -472,10 +515,8 @@ export async function planLaunchTx(params: {
     );
     if (extracted) {
       return {
-        title: `Launch ${cleanName} (${cleanSymbol})`,
-        description: `ALCClient.planLaunchWithTokenConfig · Config #${parsedConfigId.toString()} · Fee ${formatEther(
-          extracted.value
-        )} ETH`,
+        title: `Create ${cleanName} (${cleanSymbol})`,
+        description: `Config #${parsedConfigId.toString()} · Fee ${formatEther(extracted.value)} ETH`,
         ...extracted,
         expectedFeeBps: params.feeBps,
         sourceMode: 'sdk-plan',
@@ -500,10 +541,8 @@ export async function planLaunchTx(params: {
       );
       if (extracted) {
         return {
-          title: `Launch ${cleanName} (${cleanSymbol})`,
-          description: `SDK ${fnName} · Config #${parsedConfigId.toString()} · Fee ${formatEther(
-            extracted.value
-          )} ETH`,
+          title: `Create ${cleanName} (${cleanSymbol})`,
+          description: `SDK ${fnName} · Config #${parsedConfigId.toString()}`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
