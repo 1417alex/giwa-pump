@@ -1,141 +1,201 @@
 import { useMemo, useState } from 'react';
-import { createPublicClient, createWalletClient, custom, http } from 'viem';
+import { type Address } from 'viem';
+import {
+  executeConfirmedTx,
+  formatEthBalance,
+  inspectAmmoraDeployment,
+  planCreateLaunch,
+  planCurveMigration,
+  planRegisterConfig,
+  publicClient,
+  quoteAndPlanCurveTrade,
+  switchToGiwaSepolia,
+  type TxPlan,
+} from './ammora/ammoraClient';
+import { GIWA_CHAIN_ID, giwaSepolia } from './config/giwaSepolia';
 
-const GIWA_SEPOLIA_ID = Number(import.meta.env.VITE_CHAIN_ID || 91342);
-const RPC_URL = import.meta.env.VITE_GIWA_RPC_URL || 'https://sepolia-rpc.giwa.io';
 const PROJECT_NAME = import.meta.env.VITE_PROJECT_NAME || 'GIWA PUMP';
 const PREFERRED_FEE = Number(import.meta.env.VITE_PREFERRED_OWNER_FEE_PERCENT || 2);
 const SUPPORTED_FEE_PRESETS = [1, 1.5, 2];
 
-type Tab = 'launch' | 'trade' | 'graduation';
-
-interface TxPlan {
-  action: string;
-  summary: string;
-  estimatedFee: string;
-  expectedOut?: string;
-  reviewHash: string;
-  toSend: () => Promise<string>;
-}
+type Tab = 'config' | 'launch' | 'trade' | 'graduation';
 
 export default function App() {
+  const deployment = useMemo(() => inspectAmmoraDeployment(), []);
+
   const [tab, setTab] = useState<Tab>('launch');
-  const [account, setAccount] = useState<string>('');
-  const [chainOk, setChainOk] = useState(false);
+  const [account, setAccount] = useState<Address | null>(null);
+  const [ethBalance, setEthBalance] = useState<string>('');
   const [selectedFee, setSelectedFee] = useState<number>(
     SUPPORTED_FEE_PRESETS.includes(PREFERRED_FEE) ? PREFERRED_FEE : SUPPORTED_FEE_PRESETS[0]
   );
 
+  // Config form
+  const [totalSupply, setTotalSupply] = useState('1000000000');
+  const [graduationTargetEth, setGraduationTargetEth] = useState('2');
+
   // Launch form
+  const [configId, setConfigId] = useState('0');
   const [tokenName, setTokenName] = useState('');
   const [tokenSymbol, setTokenSymbol] = useState('');
-  const [tokenSupply, setTokenSupply] = useState('1000000000');
+  const [metadataUri, setMetadataUri] = useState('');
 
   // Trade form
   const [tradeSide, setTradeSide] = useState<'buy' | 'sell'>('buy');
+  const [curveAddress, setCurveAddress] = useState('');
   const [tradeAmount, setTradeAmount] = useState('0.01');
-  const [targetToken, setTargetToken] = useState('');
+  const [slippageBps, setSlippageBps] = useState('100');
+  const [quoteInfo, setQuoteInfo] = useState<{ quoted: string; minOut: string } | null>(null);
+
+  // Graduation form
+  const [gradCurveAddress, setGradCurveAddress] = useState('');
 
   // Preview / Confirmation state
   const [preview, setPreview] = useState<TxPlan | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [txHash, setTxHash] = useState('');
 
-  const feeSupported = useMemo(
-    () => SUPPORTED_FEE_PRESETS.includes(PREFERRED_FEE),
-    []
-  );
+  const feeSupported = useMemo(() => SUPPORTED_FEE_PRESETS.includes(PREFERRED_FEE), []);
+  const feeBps = Math.round(selectedFee * 100);
 
   async function connectWallet() {
-    const eth = (window as any).ethereum;
+    const eth = (window as unknown as { ethereum?: any }).ethereum;
     if (!eth) {
       setStatus('Wallet provider not found. Install MetaMask or Rabby.');
       return;
     }
     try {
-      const chainHex = `0x${GIWA_SEPOLIA_ID.toString(16)}`;
-      try {
-        await eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chainHex }] });
-      } catch (err: any) {
-        if (err?.code === 4902) {
-          await eth.request({
-            method: 'wallet_addEthereumChain',
-            params: [{
-              chainId: chainHex,
-              chainName: 'GIWA Sepolia',
-              nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-              rpcUrls: [RPC_URL],
-            }],
-          });
-        } else {
-          throw err;
-        }
-      }
-      const [addr] = await eth.request({ method: 'eth_requestAccounts' });
+      setStatus('Switching to GIWA Sepolia...');
+      await switchToGiwaSepolia();
+      const [addr] = (await eth.request({ method: 'eth_requestAccounts' })) as Address[];
       setAccount(addr);
-      setChainOk(true);
-      setStatus(`Connected to GIWA Sepolia (${GIWA_SEPOLIA_ID})`);
+      const bal = await publicClient.getBalance({ address: addr });
+      setEthBalance(formatEthBalance(bal));
+      setStatus(`Connected: ${addr}`);
     } catch (e: any) {
       setStatus(e?.message || 'Connection failed');
     }
   }
 
-  function makeReviewHash(payload: string) {
-    let h = 0;
-    for (let i = 0; i < payload.length; i++) h = (h * 31 + payload.charCodeAt(i)) >>> 0;
-    return `0x${h.toString(16).padStart(8, '0')}`;
-  }
-
-  function prepareLaunchPreview() {
-    const summary = `Create ${tokenName || 'Unnamed'} (${tokenSymbol || 'TKN'}) · Supply ${tokenSupply} · Owner fee ${selectedFee}%`;
-    setConfirmed(false);
-    setPreview({
-      action: 'CREATE_LAUNCH',
-      summary,
-      estimatedFee: `${selectedFee}% owner fee (from approved presets)`,
-      reviewHash: makeReviewHash(summary + account),
-      toSend: async () => {
-        const eth = (window as any).ethereum;
-        if (!eth || !account) throw new Error('Connect wallet first');
-        const publicClient = createPublicClient({ transport: http(RPC_URL) });
-        const walletClient = createWalletClient({ account: account as `0x${string}`, transport: custom(eth) });
-        // SDK v0.4.4 pinned deployment execution hook
-        const block = await publicClient.getBlockNumber();
-        void walletClient;
-        return `Preview verified at block #${block}. Connect your deployed ALC factory call here.`;
-      },
-    });
-  }
-
-  function prepareTradePreview() {
-    const amountNum = Number(tradeAmount || 0);
-    const estFee = (amountNum * selectedFee) / 100;
-    const summary = `${tradeSide.toUpperCase()} ${tradeAmount} ETH · Token ${targetToken || 'Not selected'} · Fee ${selectedFee}%`;
-    setConfirmed(false);
-    setPreview({
-      action: tradeSide === 'buy' ? 'BUY_CURVE' : 'SELL_CURVE',
-      summary,
-      expectedOut: tradeSide === 'buy' ? `~${(amountNum * 100000).toLocaleString()} tokens` : `~${(amountNum * 0.98).toFixed(5)} ETH`,
-      estimatedFee: `${estFee.toFixed(6)} ETH (${selectedFee}%)`,
-      reviewHash: makeReviewHash(summary + account),
-      toSend: async () => {
-        const publicClient = createPublicClient({ transport: http(RPC_URL) });
-        const block = await publicClient.getBlockNumber();
-        return `Quote verified at block #${block}. Ready to sign ALC swap.`;
-      },
-    });
-  }
-
-  async function executePreview() {
-    if (!preview || !confirmed) return;
+  async function handlePlanConfig() {
+    if (!account) return setStatus('Connect wallet first.');
     try {
-      setStatus('Executing...');
-      const msg = await preview.toSend();
-      setStatus(msg);
+      setBusy(true);
+      setTxHash('');
+      const plan = await planRegisterConfig({
+        owner: account,
+        partnerFeeRecipient: account,
+        partnerLpRecipient: account,
+        ownerFeeBps: feeBps,
+        totalSupplyTokens: totalSupply,
+        graduationTargetEth,
+      });
+      setPreview(plan);
+      setConfirmed(false);
+      setQuoteInfo(null);
+      setStatus('Config preview ready. Review before signing.');
+    } catch (e: any) {
+      setStatus(e?.message || 'Failed to build config plan');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePlanLaunch() {
+    if (!account) return setStatus('Connect wallet first.');
+    if (!tokenName.trim() || !tokenSymbol.trim()) {
+      return setStatus('Enter token name and symbol.');
+    }
+    try {
+      setBusy(true);
+      setTxHash('');
+      const plan = await planCreateLaunch({
+        creator: account,
+        configId,
+        name: tokenName,
+        symbol: tokenSymbol,
+        metadataUri,
+        feeBps,
+      });
+      setPreview(plan);
+      setConfirmed(false);
+      setQuoteInfo(null);
+      setStatus('Launch preview ready. Review before signing.');
+    } catch (e: any) {
+      setStatus(e?.message || 'Failed to build launch plan');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePlanTrade() {
+    if (!account) return setStatus('Connect wallet first.');
+    if (!curveAddress.trim()) return setStatus('Enter ALC curve address (0x...).');
+    try {
+      setBusy(true);
+      setTxHash('');
+      const result = await quoteAndPlanCurveTrade({
+        trader: account,
+        curveAddress: curveAddress.trim() as Address,
+        side: tradeSide,
+        amountDecimal: tradeAmount,
+        slippageBps: Number(slippageBps || 100),
+        feeBps,
+      });
+      setQuoteInfo({
+        quoted: result.quotedOutFormatted,
+        minOut: result.minOutFormatted,
+      });
+      setPreview(result.plan);
+      setConfirmed(false);
+      setStatus('Trade quote & preview ready. Review before signing.');
+    } catch (e: any) {
+      setStatus(e?.message || 'Failed to quote trade');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePlanMigration() {
+    if (!account) return setStatus('Connect wallet first.');
+    if (!gradCurveAddress.trim()) return setStatus('Enter ALC curve address (0x...).');
+    try {
+      setBusy(true);
+      setTxHash('');
+      const plan = await planCurveMigration({
+        caller: account,
+        curveAddress: gradCurveAddress.trim() as Address,
+        feeBps,
+      });
+      setPreview(plan);
+      setConfirmed(false);
+      setQuoteInfo(null);
+      setStatus('Graduation migration preview ready.');
+    } catch (e: any) {
+      setStatus(e?.message || 'Failed to plan migration');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExecute() {
+    if (!account || !preview || !confirmed) return;
+    try {
+      setBusy(true);
+      setStatus('Simulating & sending transaction to wallet...');
+      const res = await executeConfirmedTx(account, preview);
+      setTxHash(res.hash);
+      setStatus(`Transaction ${res.status}: ${res.hash}`);
       setPreview(null);
       setConfirmed(false);
+      const bal = await publicClient.getBalance({ address: account });
+      setEthBalance(formatEthBalance(bal));
     } catch (e: any) {
-      setStatus(e?.message || 'Execution failed');
+      setStatus(e?.shortMessage || e?.message || 'Transaction failed');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -168,16 +228,16 @@ export default function App() {
   };
 
   return (
-    <div style={{ maxWidth: 820, margin: '0 auto', padding: 24 }}>
+    <div style={{ maxWidth: 840, margin: '0 auto', padding: 24 }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 26 }}>{PROJECT_NAME}</h1>
           <div style={{ fontSize: 13, color: '#9ca3af' }}>
-            GIWA Sepolia · Chain ID {GIWA_SEPOLIA_ID} · @ammora-protocol/sdk@0.4.4
+            GIWA Sepolia · Chain ID {GIWA_CHAIN_ID} · @ammora-protocol/sdk@{deployment.sdkVersion}
           </div>
         </div>
         <button style={btn} onClick={connectWallet}>
-          {account ? `${account.slice(0, 6)}...${account.slice(-4)}` : 'Connect Wallet'}
+          {account ? `${account.slice(0, 6)}...${account.slice(-4)} (${ethBalance} ETH)` : 'Connect Wallet'}
         </button>
       </header>
 
@@ -185,7 +245,7 @@ export default function App() {
         <div style={{ fontWeight: 600, marginBottom: 8 }}>
           Operator Fee Policy {feeSupported ? '✅' : '⚠️ Unsupported preferred fee'}
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
           {SUPPORTED_FEE_PRESETS.map((f) => (
             <button
               key={f}
@@ -203,10 +263,13 @@ export default function App() {
             </button>
           ))}
         </div>
+        <div style={{ fontSize: 12, color: '#6b7280' }}>
+          Registry: {deployment.registryAddress} · Factory: {deployment.launchFactoryAddress}
+        </div>
       </div>
 
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {(['launch', 'trade', 'graduation'] as Tab[]).map((t) => (
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+        {(['launch', 'trade', 'graduation', 'config'] as Tab[]).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -225,16 +288,29 @@ export default function App() {
         ))}
       </div>
 
+      {tab === 'config' && (
+        <div style={card}>
+          <h3 style={{ marginTop: 0 }}>Register Launchpad Config (V4)</h3>
+          <label>Total Supply (tokens)</label>
+          <input style={input} value={totalSupply} onChange={(e) => setTotalSupply(e.target.value)} />
+          <label>Graduation Target (WETH)</label>
+          <input style={input} value={graduationTargetEth} onChange={(e) => setGraduationTargetEth(e.target.value)} />
+          <button style={btn} disabled={busy} onClick={handlePlanConfig}>Preview Register Config</button>
+        </div>
+      )}
+
       {tab === 'launch' && (
         <div style={card}>
           <h3 style={{ marginTop: 0 }}>Create Token (ALC Bonding Curve)</h3>
+          <label>Config ID</label>
+          <input style={input} value={configId} onChange={(e) => setConfigId(e.target.value)} placeholder="0" />
           <label>Token Name</label>
           <input style={input} value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="GIWA Doge" />
           <label>Symbol</label>
           <input style={input} value={tokenSymbol} onChange={(e) => setTokenSymbol(e.target.value)} placeholder="GDOGE" />
-          <label>Total Supply</label>
-          <input style={input} value={tokenSupply} onChange={(e) => setTokenSupply(e.target.value)} />
-          <button style={btn} onClick={prepareLaunchPreview}>Preview Launch Transaction</button>
+          <label>Metadata URI (optional)</label>
+          <input style={input} value={metadataUri} onChange={(e) => setMetadataUri(e.target.value)} placeholder="https://..." />
+          <button style={btn} disabled={busy} onClick={handlePlanLaunch}>Preview Launch Transaction</button>
         </div>
       )}
 
@@ -245,25 +321,22 @@ export default function App() {
             <button onClick={() => setTradeSide('buy')} style={{ ...btn, background: tradeSide === 'buy' ? '#22c55e' : '#374151', color: '#fff' }}>Buy</button>
             <button onClick={() => setTradeSide('sell')} style={{ ...btn, background: tradeSide === 'sell' ? '#ef4444' : '#374151', color: '#fff' }}>Sell</button>
           </div>
-          <label>Token Address / Launch ID</label>
-          <input style={input} value={targetToken} onChange={(e) => setTargetToken(e.target.value)} placeholder="0x..." />
-          <label>Amount (ETH)</label>
+          <label>ALC Curve Address</label>
+          <input style={input} value={curveAddress} onChange={(e) => setCurveAddress(e.target.value)} placeholder="0x..." />
+          <label>Amount ({tradeSide === 'buy' ? 'ETH' : 'Tokens'})</label>
           <input style={input} value={tradeAmount} onChange={(e) => setTradeAmount(e.target.value)} />
-          <button style={btn} onClick={prepareTradePreview}>Quote & Preview Trade</button>
+          <label>Slippage (bps, 100 = 1%)</label>
+          <input style={input} value={slippageBps} onChange={(e) => setSlippageBps(e.target.value)} />
+          <button style={btn} disabled={busy} onClick={handlePlanTrade}>Quote & Preview Trade</button>
         </div>
       )}
 
       {tab === 'graduation' && (
         <div style={card}>
-          <h3 style={{ marginTop: 0 }}>Graduation View</h3>
-          <p style={{ color: '#9ca3af', fontSize: 14 }}>
-            Track quote reserve vs target threshold before migrating liquidity from ALC bonding curve to the configured pool.
-          </p>
-          <div style={{ background: '#0b0f17', borderRadius: 8, padding: 12, border: '1px solid #1f2937' }}>
-            <div>Status: {chainOk ? 'Connected to GIWA Sepolia' : 'Wallet not connected'}</div>
-            <div>Active Fee Tier: {selectedFee}%</div>
-            <div>Progress: 0% (select a live launch address to inspect on-chain reserves)</div>
-          </div>
+          <h3 style={{ marginTop: 0 }}>Graduation View & Migration</h3>
+          <label>ALC Curve Address</label>
+          <input style={input} value={gradCurveAddress} onChange={(e) => setGradCurveAddress(e.target.value)} placeholder="0x..." />
+          <button style={btn} disabled={busy} onClick={handlePlanMigration}>Preview Migrate</button>
         </div>
       )}
 
@@ -271,19 +344,25 @@ export default function App() {
         <div style={{ ...card, borderColor: '#f59e0b' }}>
           <h4 style={{ marginTop: 0, color: '#fbbf24' }}>Transaction Preview — Review Before Signing</h4>
           <div style={{ fontSize: 14, lineHeight: 1.7 }}>
-            <div><b>Action:</b> {preview.action}</div>
-            <div><b>Summary:</b> {preview.summary}</div>
-            {preview.expectedOut && <div><b>Expected Out:</b> {preview.expectedOut}</div>}
-            <div><b>Expected Fee:</b> {preview.estimatedFee}</div>
-            <div><b>Review Hash:</b> <code>{preview.reviewHash}</code></div>
+            <div><b>Title:</b> {preview.title}</div>
+            <div><b>Details:</b> {preview.description}</div>
+            <div><b>To:</b> <code>{preview.to}</code></div>
+            <div><b>Mode:</b> {preview.sourceMode}</div>
+            <div><b>Expected Fee:</b> {(preview.expectedFeeBps / 100).toFixed(2)}%</div>
+            {quoteInfo && (
+              <>
+                <div><b>Quoted Out:</b> {quoteInfo.quoted}</div>
+                <div><b>Min Out:</b> {quoteInfo.minOut}</div>
+              </>
+            )}
           </div>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, fontSize: 14 }}>
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
             I reviewed the quote, fee policy, and transaction plan.
           </label>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button style={{ ...btn, opacity: confirmed ? 1 : 0.5 }} disabled={!confirmed} onClick={executePreview}>
-              Confirm & Sign
+            <button style={{ ...btn, opacity: confirmed && !busy ? 1 : 0.5 }} disabled={!confirmed || busy} onClick={handleExecute}>
+              {busy ? 'Sending...' : 'Confirm & Sign'}
             </button>
             <button onClick={() => setPreview(null)} style={{ ...btn, background: '#374151', color: '#fff' }}>
               Cancel
@@ -293,7 +372,19 @@ export default function App() {
       )}
 
       {status && (
-        <div style={{ fontSize: 13, color: '#93c5fd', marginTop: 8 }}>{status}</div>
+        <div style={{ fontSize: 13, color: '#93c5fd', marginTop: 8, wordBreak: 'break-all' }}>{status}</div>
+      )}
+      {txHash && (
+        <div style={{ fontSize: 13, marginTop: 6 }}>
+          <a
+            href={`${giwaSepolia.blockExplorers.default.url}/tx/${txHash}`}
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: '#22c55e' }}
+          >
+            View on GIWA Sepolia Explorer ↗
+          </a>
+        </div>
       )}
     </div>
   );
