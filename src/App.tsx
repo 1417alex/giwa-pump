@@ -1,89 +1,101 @@
-import { useMemo, useState } from 'react';
-import * as AmmoraSDK from '@ammora-protocol/sdk';
+import { useEffect, useMemo, useState } from 'react';
 import { type Address } from 'viem';
 import {
   executeConfirmedTx,
   formatEthBalance,
-  inspectAmmoraDeployment,
-  planCreateLaunch,
-  planCurveMigration,
-  planRegisterConfig,
+  loadPinnedDeployment,
+  planConfigTx,
+  planGraduationTx,
+  planLaunchTx,
   publicClient,
-  quoteAndPlanCurveTrade,
+  quoteAndPlanTrade,
+  readGraduationView,
+  SUPPORTED_FEE_PRESETS,
   switchToGiwaSepolia,
+  type DeploymentSummary,
+  type MigrationViewData,
   type TxPlan,
 } from './ammora/ammoraClient';
 import { GIWA_CHAIN_ID, giwaSepolia } from './config/giwaSepolia';
 
 const PROJECT_NAME = import.meta.env.VITE_PROJECT_NAME || 'GIWA PUMP';
 const PREFERRED_FEE = Number(import.meta.env.VITE_PREFERRED_OWNER_FEE_PERCENT || 2);
-const SUPPORTED_FEE_PRESETS = [1, 1.5, 2];
 
-type Tab = 'config' | 'launch' | 'trade' | 'graduation';
+type Tab = 'launch' | 'trade' | 'graduation' | 'config';
 
 export default function App() {
-  if (!(window as any).__ammoraLogged) {
-    (window as any).__ammoraLogged = true;
-    const keys = Object.keys(AmmoraSDK);
-    console.log(
-      'AMMORA_MATCHES:',
-      keys.filter((k) =>
-        /launch|catalog|deploy|giwa|registry|factory|config|curve|alc|build|plan|quote/i.test(k)
-      )
-    );
-    console.log(
-      'ALCClient proto:',
-      Object.getOwnPropertyNames((AmmoraSDK as any).ALCClient?.prototype || {})
-    );
-  }
-
-  const deployment = useMemo(() => inspectAmmoraDeployment(), []);
+  const [deployment, setDeployment] = useState<DeploymentSummary>({
+    sdkVersion: '0.4.4',
+    chainId: GIWA_CHAIN_ID,
+    rpcUrl: giwaSepolia.rpcUrls.default.http[0],
+    registryAddress: '0x0000000000000000000000000000000000000000',
+    launchFactoryAddress: '0x0000000000000000000000000000000000000000',
+    wethAddress: '0x4200000000000000000000000000000000000006',
+    deploymentSourceName: 'Loading...',
+    supportedFeePercents: SUPPORTED_FEE_PRESETS,
+    configs: [],
+  });
 
   const [tab, setTab] = useState<Tab>('launch');
   const [account, setAccount] = useState<Address | null>(null);
-  const [ethBalance, setEthBalance] = useState<string>('');
+  const [ethBalance, setEthBalance] = useState('');
   const [selectedFee, setSelectedFee] = useState<number>(
     SUPPORTED_FEE_PRESETS.includes(PREFERRED_FEE) ? PREFERRED_FEE : SUPPORTED_FEE_PRESETS[0]
   );
 
-  // Config form
+  // Config
   const [totalSupply, setTotalSupply] = useState('1000000000');
   const [graduationTargetEth, setGraduationTargetEth] = useState('2');
 
-  // Launch form
+  // Launch
   const [configId, setConfigId] = useState('0');
   const [tokenName, setTokenName] = useState('');
   const [tokenSymbol, setTokenSymbol] = useState('');
   const [metadataUri, setMetadataUri] = useState('');
 
-  // Trade form
+  // Trade
   const [tradeSide, setTradeSide] = useState<'buy' | 'sell'>('buy');
   const [curveAddress, setCurveAddress] = useState('');
   const [tradeAmount, setTradeAmount] = useState('0.01');
   const [slippageBps, setSlippageBps] = useState('100');
   const [quoteInfo, setQuoteInfo] = useState<{ quoted: string; minOut: string } | null>(null);
 
-  // Graduation form
+  // Graduation
   const [gradCurveAddress, setGradCurveAddress] = useState('');
+  const [gradView, setGradView] = useState<MigrationViewData | null>(null);
 
-  // Preview / Confirmation state
+  // Preview
   const [preview, setPreview] = useState<TxPlan | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [txHash, setTxHash] = useState('');
 
-  const feeSupported = useMemo(() => SUPPORTED_FEE_PRESETS.includes(PREFERRED_FEE), []);
+  useEffect(() => {
+    loadPinnedDeployment()
+      .then((dep) => {
+        setDeployment(dep);
+        if (!dep.supportedFeePercents.includes(selectedFee)) {
+          setSelectedFee(dep.supportedFeePercents[0] ?? 1.5);
+        }
+        if (dep.configs.length > 0 && configId === '0') {
+          setConfigId(dep.configs[0].id);
+        }
+      })
+      .catch((e) => setStatus(e?.message || 'Catalog load failed'));
+  }, []);
+
+  const preferredSupported = useMemo(
+    () => deployment.supportedFeePercents.includes(PREFERRED_FEE),
+    [deployment.supportedFeePercents]
+  );
   const feeBps = Math.round(selectedFee * 100);
 
   async function connectWallet() {
     const eth = (window as unknown as { ethereum?: any }).ethereum;
-    if (!eth) {
-      setStatus('Wallet provider not found. Install MetaMask or Rabby.');
-      return;
-    }
+    if (!eth) return setStatus('Wallet provider not found.');
     try {
-      setStatus('Switching to GIWA Sepolia...');
+      setBusy(true);
       await switchToGiwaSepolia();
       const [addr] = (await eth.request({ method: 'eth_requestAccounts' })) as Address[];
       setAccount(addr);
@@ -91,68 +103,36 @@ export default function App() {
       setEthBalance(formatEthBalance(bal));
       setStatus(`Connected: ${addr}`);
     } catch (e: any) {
-      setStatus(e?.message || 'Connection failed');
-    }
-  }
-
-  async function handlePlanConfig() {
-    if (!account) return setStatus('Connect wallet first.');
-    try {
-      setBusy(true);
-      setTxHash('');
-      const plan = await planRegisterConfig({
-        owner: account,
-        partnerFeeRecipient: account,
-        partnerLpRecipient: account,
-        ownerFeeBps: feeBps,
-        totalSupplyTokens: totalSupply,
-        graduationTargetEth,
-      });
-      setPreview(plan);
-      setConfirmed(false);
-      setQuoteInfo(null);
-      setStatus('Config preview ready. Review before signing.');
-    } catch (e: any) {
-      setStatus(e?.message || 'Failed to build config plan');
+      setStatus(e?.shortMessage || e?.message || 'Wallet connection failed');
     } finally {
       setBusy(false);
     }
   }
 
-  async function handlePlanLaunch() {
+  async function handlePreview(fn: () => Promise<TxPlan>, clearQuote = true) {
     if (!account) return setStatus('Connect wallet first.');
-    if (!tokenName.trim() || !tokenSymbol.trim()) {
-      return setStatus('Enter token name and symbol.');
-    }
     try {
       setBusy(true);
       setTxHash('');
-      const plan = await planCreateLaunch({
-        creator: account,
-        configId,
-        name: tokenName,
-        symbol: tokenSymbol,
-        metadataUri,
-        feeBps,
-      });
+      if (clearQuote) setQuoteInfo(null);
+      const plan = await fn();
       setPreview(plan);
       setConfirmed(false);
-      setQuoteInfo(null);
-      setStatus('Launch preview ready. Review before signing.');
+      setStatus('Transaction plan ready. Confirm checkbox to sign.');
     } catch (e: any) {
-      setStatus(e?.message || 'Failed to build launch plan');
+      setStatus(e?.shortMessage || e?.message || 'Failed to build transaction plan');
     } finally {
       setBusy(false);
     }
   }
 
-  async function handlePlanTrade() {
+  async function handleTradePreview() {
     if (!account) return setStatus('Connect wallet first.');
-    if (!curveAddress.trim()) return setStatus('Enter ALC curve address (0x...).');
+    if (!curveAddress.trim()) return setStatus('Enter ALC curve address.');
     try {
       setBusy(true);
       setTxHash('');
-      const result = await quoteAndPlanCurveTrade({
+      const res = await quoteAndPlanTrade({
         trader: account,
         curveAddress: curveAddress.trim() as Address,
         side: tradeSide,
@@ -160,37 +140,26 @@ export default function App() {
         slippageBps: Number(slippageBps || 100),
         feeBps,
       });
-      setQuoteInfo({
-        quoted: result.quotedOutFormatted,
-        minOut: result.minOutFormatted,
-      });
-      setPreview(result.plan);
+      setQuoteInfo({ quoted: res.quotedOut, minOut: res.minOut });
+      setPreview(res.plan);
       setConfirmed(false);
-      setStatus('Trade quote & preview ready. Review before signing.');
+      setStatus('Quote & plan ready. Confirm checkbox to sign.');
     } catch (e: any) {
-      setStatus(e?.message || 'Failed to quote trade');
+      setStatus(e?.shortMessage || e?.message || 'Quote failed');
     } finally {
       setBusy(false);
     }
   }
 
-  async function handlePlanMigration() {
-    if (!account) return setStatus('Connect wallet first.');
-    if (!gradCurveAddress.trim()) return setStatus('Enter ALC curve address (0x...).');
+  async function handleLoadGraduation() {
+    if (!gradCurveAddress.trim()) return setStatus('Enter ALC curve address.');
     try {
       setBusy(true);
-      setTxHash('');
-      const plan = await planCurveMigration({
-        caller: account,
-        curveAddress: gradCurveAddress.trim() as Address,
-        feeBps,
-      });
-      setPreview(plan);
-      setConfirmed(false);
-      setQuoteInfo(null);
-      setStatus('Graduation migration preview ready.');
+      const data = await readGraduationView(gradCurveAddress.trim() as Address);
+      setGradView(data);
+      setStatus('Graduation state loaded.');
     } catch (e: any) {
-      setStatus(e?.message || 'Failed to plan migration');
+      setStatus(e?.shortMessage || e?.message || 'Failed to load graduation state');
     } finally {
       setBusy(false);
     }
@@ -200,7 +169,7 @@ export default function App() {
     if (!account || !preview || !confirmed) return;
     try {
       setBusy(true);
-      setStatus('Simulating & sending transaction to wallet...');
+      setStatus('Simulating & sending transaction...');
       const res = await executeConfirmedTx(account, preview);
       setTxHash(res.hash);
       setStatus(`Transaction ${res.status}: ${res.hash}`);
@@ -209,7 +178,7 @@ export default function App() {
       const bal = await publicClient.getBalance({ address: account });
       setEthBalance(formatEthBalance(bal));
     } catch (e: any) {
-      setStatus(e?.shortMessage || e?.message || 'Transaction failed');
+      setStatus(e?.shortMessage || e?.message || 'Transaction reverted');
     } finally {
       setBusy(false);
     }
@@ -244,25 +213,25 @@ export default function App() {
   };
 
   return (
-    <div style={{ maxWidth: 840, margin: '0 auto', padding: 24 }}>
+    <div style={{ maxWidth: 860, margin: '0 auto', padding: 24 }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 26 }}>{PROJECT_NAME}</h1>
           <div style={{ fontSize: 13, color: '#9ca3af' }}>
-            GIWA Sepolia · Chain ID {GIWA_CHAIN_ID} · @ammora-protocol/sdk@{deployment.sdkVersion}
+            GIWA Sepolia · Chain {GIWA_CHAIN_ID} · @ammora-protocol/sdk@{deployment.sdkVersion} · {deployment.deploymentSourceName}
           </div>
         </div>
-        <button style={btn} onClick={connectWallet}>
+        <button style={btn} onClick={connectWallet} disabled={busy}>
           {account ? `${account.slice(0, 6)}...${account.slice(-4)} (${ethBalance} ETH)` : 'Connect Wallet'}
         </button>
       </header>
 
       <div style={card}>
         <div style={{ fontWeight: 600, marginBottom: 8 }}>
-          Operator Fee Policy {feeSupported ? '✅' : '⚠️ Unsupported preferred fee'}
+          Operator Fee Policy {preferredSupported ? '✅' : `⚠️ Preferred ${PREFERRED_FEE}% unsupported — choose preset`}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-          {SUPPORTED_FEE_PRESETS.map((f) => (
+          {deployment.supportedFeePercents.map((f) => (
             <button
               key={f}
               onClick={() => setSelectedFee(f)}
@@ -279,12 +248,12 @@ export default function App() {
             </button>
           ))}
         </div>
-        <div style={{ fontSize: 12, color: '#6b7280' }}>
+        <div style={{ fontSize: 12, color: '#9ca3af' }}>
           Registry: {deployment.registryAddress} · Factory: {deployment.launchFactoryAddress}
         </div>
       </div>
 
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
         {(['launch', 'trade', 'graduation', 'config'] as Tab[]).map((t) => (
           <button
             key={t}
@@ -304,35 +273,42 @@ export default function App() {
         ))}
       </div>
 
-      {tab === 'config' && (
-        <div style={card}>
-          <h3 style={{ marginTop: 0 }}>Register Launchpad Config (V4)</h3>
-          <label>Total Supply (tokens)</label>
-          <input style={input} value={totalSupply} onChange={(e) => setTotalSupply(e.target.value)} />
-          <label>Graduation Target (WETH)</label>
-          <input style={input} value={graduationTargetEth} onChange={(e) => setGraduationTargetEth(e.target.value)} />
-          <button style={btn} disabled={busy} onClick={handlePlanConfig}>Preview Register Config</button>
-        </div>
-      )}
-
       {tab === 'launch' && (
         <div style={card}>
           <h3 style={{ marginTop: 0 }}>Create Token (ALC Bonding Curve)</h3>
           <label>Config ID</label>
-          <input style={input} value={configId} onChange={(e) => setConfigId(e.target.value)} placeholder="0" />
+          <input style={input} value={configId} onChange={(e) => setConfigId(e.target.value)} />
           <label>Token Name</label>
-          <input style={input} value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="GIWA Doge" />
+          <input style={input} value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="GIWA PUMP" />
           <label>Symbol</label>
-          <input style={input} value={tokenSymbol} onChange={(e) => setTokenSymbol(e.target.value)} placeholder="GDOGE" />
-          <label>Metadata URI (optional)</label>
+          <input style={input} value={tokenSymbol} onChange={(e) => setTokenSymbol(e.target.value)} placeholder="GPUMP" />
+          <label>Metadata URI</label>
           <input style={input} value={metadataUri} onChange={(e) => setMetadataUri(e.target.value)} placeholder="https://..." />
-          <button style={btn} disabled={busy} onClick={handlePlanLaunch}>Preview Launch Transaction</button>
+          <button
+            style={btn}
+            disabled={busy}
+            onClick={() =>
+              handlePreview(() =>
+                planLaunchTx({
+                  creator: account!,
+                  configId,
+                  name: tokenName,
+                  symbol: tokenSymbol,
+                  metadataUri,
+                  feeBps,
+                  deployment,
+                })
+              )
+            }
+          >
+            Preview Launch
+          </button>
         </div>
       )}
 
       {tab === 'trade' && (
         <div style={card}>
-          <h3 style={{ marginTop: 0 }}>Bonding Curve Swap</h3>
+          <h3 style={{ marginTop: 0 }}>Bonding Curve Trade</h3>
           <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
             <button onClick={() => setTradeSide('buy')} style={{ ...btn, background: tradeSide === 'buy' ? '#22c55e' : '#374151', color: '#fff' }}>Buy</button>
             <button onClick={() => setTradeSide('sell')} style={{ ...btn, background: tradeSide === 'sell' ? '#ef4444' : '#374151', color: '#fff' }}>Sell</button>
@@ -341,26 +317,73 @@ export default function App() {
           <input style={input} value={curveAddress} onChange={(e) => setCurveAddress(e.target.value)} placeholder="0x..." />
           <label>Amount ({tradeSide === 'buy' ? 'ETH' : 'Tokens'})</label>
           <input style={input} value={tradeAmount} onChange={(e) => setTradeAmount(e.target.value)} />
-          <label>Slippage (bps, 100 = 1%)</label>
+          <label>Slippage (bps)</label>
           <input style={input} value={slippageBps} onChange={(e) => setSlippageBps(e.target.value)} />
-          <button style={btn} disabled={busy} onClick={handlePlanTrade}>Quote & Preview Trade</button>
+          <button style={btn} disabled={busy} onClick={handleTradePreview}>Quote & Preview Trade</button>
         </div>
       )}
 
       {tab === 'graduation' && (
         <div style={card}>
-          <h3 style={{ marginTop: 0 }}>Graduation View & Migration</h3>
+          <h3 style={{ marginTop: 0 }}>Graduation View</h3>
           <label>ALC Curve Address</label>
           <input style={input} value={gradCurveAddress} onChange={(e) => setGradCurveAddress(e.target.value)} placeholder="0x..." />
-          <button style={btn} disabled={busy} onClick={handlePlanMigration}>Preview Migrate</button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button style={{ ...btn, background: '#374151', color: '#fff' }} disabled={busy} onClick={handleLoadGraduation}>
+              Check Progress
+            </button>
+            <button
+              style={btn}
+              disabled={busy}
+              onClick={() =>
+                handlePreview(() =>
+                  planGraduationTx({ caller: account!, curveAddress: gradCurveAddress.trim() as Address, feeBps })
+                )
+              }
+            >
+              Preview Migrate
+            </button>
+          </div>
+          {gradView && (
+            <pre style={{ marginTop: 12, background: '#0b0f17', padding: 12, borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>
+              Progress: {gradView.progressText}{'\n'}Preflight: {gradView.preflightText}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {tab === 'config' && (
+        <div style={card}>
+          <h3 style={{ marginTop: 0 }}>Register Launch Config</h3>
+          <label>Total Supply</label>
+          <input style={input} value={totalSupply} onChange={(e) => setTotalSupply(e.target.value)} />
+          <label>Graduation Target (WETH)</label>
+          <input style={input} value={graduationTargetEth} onChange={(e) => setGraduationTargetEth(e.target.value)} />
+          <button
+            style={btn}
+            disabled={busy}
+            onClick={() =>
+              handlePreview(() =>
+                planConfigTx({
+                  owner: account!,
+                  feeBps,
+                  totalSupplyTokens: totalSupply,
+                  graduationTargetEth,
+                  deployment,
+                })
+              )
+            }
+          >
+            Preview Config
+          </button>
         </div>
       )}
 
       {preview && (
         <div style={{ ...card, borderColor: '#f59e0b' }}>
-          <h4 style={{ marginTop: 0, color: '#fbbf24' }}>Transaction Preview — Review Before Signing</h4>
+          <h4 style={{ marginTop: 0, color: '#fbbf24' }}>Transaction Preview</h4>
           <div style={{ fontSize: 14, lineHeight: 1.7 }}>
-            <div><b>Title:</b> {preview.title}</div>
+            <div><b>Action:</b> {preview.title}</div>
             <div><b>Details:</b> {preview.description}</div>
             <div><b>To:</b> <code>{preview.to}</code></div>
             <div><b>Mode:</b> {preview.sourceMode}</div>
@@ -374,7 +397,7 @@ export default function App() {
           </div>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, fontSize: 14 }}>
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-            I reviewed the quote, fee policy, and transaction plan.
+            I confirm the quote, fee policy, and transaction plan.
           </label>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
             <button style={{ ...btn, opacity: confirmed && !busy ? 1 : 0.5 }} disabled={!confirmed || busy} onClick={handleExecute}>
@@ -387,17 +410,10 @@ export default function App() {
         </div>
       )}
 
-      {status && (
-        <div style={{ fontSize: 13, color: '#93c5fd', marginTop: 8, wordBreak: 'break-all' }}>{status}</div>
-      )}
+      {status && <div style={{ fontSize: 13, color: '#93c5fd', wordBreak: 'break-all' }}>{status}</div>}
       {txHash && (
-        <div style={{ fontSize: 13, marginTop: 6 }}>
-          <a
-            href={`${giwaSepolia.blockExplorers.default.url}/tx/${txHash}`}
-            target="_blank"
-            rel="noreferrer"
-            style={{ color: '#22c55e' }}
-          >
+        <div style={{ marginTop: 6 }}>
+          <a href={`${giwaSepolia.blockExplorers.default.url}/tx/${txHash}`} target="_blank" rel="noreferrer" style={{ color: '#22c55e' }}>
             View on GIWA Sepolia Explorer ↗
           </a>
         </div>
