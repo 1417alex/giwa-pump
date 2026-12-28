@@ -1,0 +1,482 @@
+import {
+  createPublicClient,
+  createWalletClient,
+  custom,
+  encodeFunctionData,
+  formatEther,
+  formatUnits,
+  http,
+  parseAbi,
+  parseUnits,
+  type Address,
+  type Hash,
+  type Hex,
+} from 'viem';
+import * as AmmoraSDK from '@ammora-protocol/sdk';
+import {
+  GIWA_CHAIN_ID,
+  GIWA_RPC_URL,
+  giwaSepolia,
+} from '../config/giwaSepolia';
+
+export const LAUNCH_TOKEN_DECIMALS = 9;
+export const QUOTE_WETH_DECIMALS = 18;
+
+export interface TxPlan {
+  title: string;
+  description: string;
+  to: Address;
+  data: Hex;
+  value: bigint;
+  expectedFeeBps: number;
+  sourceMode: 'sdk' | 'direct-abi';
+}
+
+export interface DeploymentSummary {
+  sdkVersion: string;
+  chainId: number;
+  rpcUrl: string;
+  registryAddress: Address;
+  launchFactoryAddress: Address;
+  wethAddress: Address;
+  deploymentSourceName: string;
+}
+
+const ZERO_ADDRESS =
+  '0x0000000000000000000000000000000000000000' as Address;
+const DEFAULT_WETH =
+  '0x4200000000000000000000000000000000000006' as Address;
+
+const GIWA_SEPOLIA_REGISTRY = (import.meta.env.VITE_GIWA_REGISTRY_ADDRESS ||
+  '0x6d043014972b87406C4757a5f2d655A24e0b0aF9') as Address;
+
+const GIWA_SEPOLIA_LAUNCH_FACTORY = (import.meta.env
+  .VITE_GIWA_LAUNCH_FACTORY_ADDRESS ||
+  '0x35353a2Dab7426EcCAe6f5FB267702a542ab68fA') as Address;
+
+const LAUNCH_FACTORY_ABI = parseAbi([
+  'function createLaunch(string name, string symbol, string metadataURI, uint256 configId) external payable returns (address token, address curve)',
+]);
+
+const REGISTRY_CONFIG_ABI = parseAbi([
+  'function registerConfig(address owner, address partnerFeeRecipient, address partnerLpRecipient, uint16 ownerFeeBps, uint8 tokenDecimals, uint256 totalSupply, uint256 graduationTarget) external payable returns (uint256)',
+]);
+
+const CURVE_TRADE_ABI = parseAbi([
+  'function buy(address recipient, uint256 amountIn, uint256 minAmountOut) external payable returns (uint256)',
+  'function sell(address recipient, uint256 amountIn, uint256 minAmountOut) external returns (uint256)',
+  'function migrate() external returns (address)',
+]);
+
+function toSafeBigInt(val: unknown, fallback = 0n): bigint {
+  if (typeof val === 'bigint') return val;
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+    return BigInt(Math.trunc(val));
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    try {
+      return BigInt(val.trim());
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+function toSafeAddress(val: unknown): Address | null {
+  if (typeof val === 'string' && /^0x[a-fA-F0-9]{40}$/.test(val.trim())) {
+    const addr = val.trim() as Address;
+    return addr.toLowerCase() === ZERO_ADDRESS.toLowerCase() ? null : addr;
+  }
+  return null;
+}
+
+function toSafeHex(val: unknown, fallback: Hex = '0x'): Hex {
+  if (typeof val === 'string' && /^0x[a-fA-F0-9]*$/.test(val.trim())) {
+    return val.trim() as Hex;
+  }
+  return fallback;
+}
+
+function normalizeDecimals(raw: unknown): number {
+  const num = Number(raw ?? LAUNCH_TOKEN_DECIMALS);
+  if (!Number.isInteger(num) || num < 0 || num > 9) {
+    throw new Error(
+      'launch.tokenDecimals must be an unsigned integer no greater than 9'
+    );
+  }
+  return num;
+}
+
+export const publicClient = createPublicClient({
+  chain: giwaSepolia,
+  transport: http(GIWA_RPC_URL),
+});
+
+export function getWalletClient() {
+  const eth = (window as unknown as { ethereum?: any }).ethereum;
+  if (!eth) {
+    throw new Error('EVM wallet not found. Please install MetaMask or Rabby.');
+  }
+  return createWalletClient({
+    chain: giwaSepolia,
+    transport: custom(eth),
+  });
+}
+
+export async function switchToGiwaSepolia(): Promise<void> {
+  const eth = (window as unknown as { ethereum?: any }).ethereum;
+  if (!eth) {
+    throw new Error('EVM wallet not found.');
+  }
+  const hexChainId = `0x${GIWA_CHAIN_ID.toString(16)}`;
+  try {
+    await eth.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: hexChainId }],
+    });
+  } catch (err: any) {
+    if (err?.code === 4902) {
+      await eth.request({
+        method: 'wallet_addEthereumChain',
+        params: [
+          {
+            chainId: hexChainId,
+            chainName: giwaSepolia.name,
+            nativeCurrency: giwaSepolia.nativeCurrency,
+            rpcUrls: [GIWA_RPC_URL],
+            blockExplorerUrls: [giwaSepolia.blockExplorers.default.url],
+          },
+        ],
+      });
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function inspectAmmoraDeployment(): DeploymentSummary {
+  const registryAddress = toSafeAddress(GIWA_SEPOLIA_REGISTRY) || ZERO_ADDRESS;
+  const launchFactoryAddress =
+    toSafeAddress(GIWA_SEPOLIA_LAUNCH_FACTORY) || ZERO_ADDRESS;
+
+  return {
+    sdkVersion: '0.4.4',
+    chainId: GIWA_CHAIN_ID,
+    rpcUrl: GIWA_RPC_URL,
+    registryAddress,
+    launchFactoryAddress,
+    wethAddress: DEFAULT_WETH,
+    deploymentSourceName: 'ALCSegmentedFactoryV4 (GIWA Sepolia)',
+  };
+}
+
+function extractTxFields(
+  built: any,
+  fallbackTo: Address,
+  fallbackData: Hex,
+  fallbackValue = 0n
+): { to: Address; data: Hex; value: bigint } {
+  const txObj = built?.tx ?? built?.transaction ?? built?.request ?? built ?? {};
+  const resolvedTo =
+    toSafeAddress(
+      txObj.to ?? built?.to ?? txObj.target ?? txObj.contractAddress
+    ) || fallbackTo;
+
+  return {
+    to: resolvedTo,
+    data: toSafeHex(txObj.data ?? built?.data ?? txObj.calldata, fallbackData),
+    value: toSafeBigInt(txObj.value ?? built?.value, fallbackValue),
+  };
+}
+
+export async function planRegisterConfig(params: {
+  owner: Address;
+  partnerFeeRecipient: Address;
+  partnerLpRecipient: Address;
+  ownerFeeBps: number;
+  totalSupplyTokens: string;
+  graduationTargetEth: string;
+  tokenDecimals?: number;
+}): Promise<TxPlan> {
+  const sdkAny = AmmoraSDK as Record<string, any>;
+  const deployment = inspectAmmoraDeployment();
+  const decimals = normalizeDecimals(params.tokenDecimals);
+
+  const totalSupplyRaw = parseUnits(
+    params.totalSupplyTokens || '1000000000',
+    decimals
+  );
+  const graduationTargetRaw = parseUnits(
+    params.graduationTargetEth || '2',
+    QUOTE_WETH_DECIMALS
+  );
+
+  const fallbackData = encodeFunctionData({
+    abi: REGISTRY_CONFIG_ABI,
+    functionName: 'registerConfig',
+    args: [
+      params.owner,
+      params.partnerFeeRecipient,
+      params.partnerLpRecipient,
+      params.ownerFeeBps,
+      decimals,
+      totalSupplyRaw,
+      graduationTargetRaw,
+    ],
+  });
+
+  if (typeof sdkAny.buildCreateAmmoraV4Config === 'function') {
+    try {
+      const built = await sdkAny.buildCreateAmmoraV4Config({
+        chainId: GIWA_CHAIN_ID,
+        registry: deployment.registryAddress,
+        configRegistry: deployment.registryAddress,
+        owner: params.owner,
+        partnerFeeRecipient: params.partnerFeeRecipient,
+        partnerLpRecipient: params.partnerLpRecipient,
+        partnerFeeBps: params.ownerFeeBps,
+        tokenDecimals: decimals,
+        totalSupply: totalSupplyRaw,
+        graduationTarget: graduationTargetRaw,
+      });
+
+      const extracted = extractTxFields(
+        built,
+        deployment.registryAddress,
+        fallbackData,
+        0n
+      );
+
+      return {
+        title: 'Register Launchpad Config (V4)',
+        description: `Owner: ${params.owner} · Decimals: ${decimals} · Fee: ${(params.ownerFeeBps / 100).toFixed(2)}% · Target: ${params.graduationTargetEth} WETH`,
+        ...extracted,
+        expectedFeeBps: params.ownerFeeBps,
+        sourceMode: 'sdk',
+      };
+    } catch (err) {
+      console.warn('SDK buildCreateAmmoraV4Config fallback:', err);
+    }
+  }
+
+  return {
+    title: 'Register Launchpad Config (V4)',
+    description: `Owner: ${params.owner} · Decimals: ${decimals} · Fee: ${(params.ownerFeeBps / 100).toFixed(2)}% · Target: ${params.graduationTargetEth} WETH`,
+    to: deployment.registryAddress,
+    data: fallbackData,
+    value: 0n,
+    expectedFeeBps: params.ownerFeeBps,
+    sourceMode: 'direct-abi',
+  };
+}
+
+export async function planCreateLaunch(params: {
+  creator: Address;
+  configId: string;
+  name: string;
+  symbol: string;
+  metadataUri: string;
+  feeBps: number;
+  tokenDecimals?: number;
+}): Promise<TxPlan> {
+  const deployment = inspectAmmoraDeployment();
+  const decimals = normalizeDecimals(params.tokenDecimals);
+
+  const rawId = params.configId.trim();
+  const parsedConfigId = /^\d+$/.test(rawId) ? BigInt(rawId) : 0n;
+  const cleanName = params.name.trim();
+  const cleanSymbol = params.symbol.trim().toUpperCase();
+  const cleanUri = params.metadataUri.trim();
+
+  const data = encodeFunctionData({
+    abi: LAUNCH_FACTORY_ABI,
+    functionName: 'createLaunch',
+    args: [cleanName, cleanSymbol, cleanUri, parsedConfigId],
+  });
+
+  return {
+    title: `Launch Token ${cleanName} (${cleanSymbol})`,
+    description: `Config ID: ${parsedConfigId.toString()} · Decimals: ${decimals} · Factory: ${deployment.launchFactoryAddress.slice(0, 8)}...`,
+    to: deployment.launchFactoryAddress,
+    data,
+    value: 0n,
+    expectedFeeBps: params.feeBps,
+    sourceMode: 'direct-abi',
+  };
+}
+
+export async function quoteAndPlanCurveTrade(params: {
+  trader: Address;
+  curveAddress: Address;
+  side: 'buy' | 'sell';
+  amountDecimal: string;
+  slippageBps: number;
+  feeBps: number;
+  tokenDecimals?: number;
+}): Promise<{
+  quotedOutFormatted: string;
+  minOutFormatted: string;
+  plan: TxPlan;
+}> {
+  const sdkAny = AmmoraSDK as Record<string, any>;
+  const curveAddr = (toSafeAddress(params.curveAddress) ||
+    params.curveAddress) as Address;
+  const tokenDecimals = normalizeDecimals(params.tokenDecimals);
+
+  const inDecimals =
+    params.side === 'buy' ? QUOTE_WETH_DECIMALS : tokenDecimals;
+  const outDecimals =
+    params.side === 'buy' ? tokenDecimals : QUOTE_WETH_DECIMALS;
+
+  const amountInRaw = parseUnits(params.amountDecimal || '0', inDecimals);
+  let expectedOut = 0n;
+
+  if (sdkAny.AmmoraV4LaunchCurveClient) {
+    try {
+      const curveClient = new sdkAny.AmmoraV4LaunchCurveClient({
+        publicClient,
+        curveAddress: curveAddr,
+        chainId: GIWA_CHAIN_ID,
+      });
+
+      const quote =
+        params.side === 'buy'
+          ? await curveClient.quoteBuy({ amountIn: amountInRaw })
+          : await curveClient.quoteSell({ amountIn: amountInRaw });
+
+      expectedOut = toSafeBigInt(
+        quote?.amountOut ?? quote?.outputAmount ?? quote?.outAmount,
+        0n
+      );
+    } catch (err) {
+      console.warn('SDK quote fallback:', err);
+    }
+  }
+
+  const minOut =
+    (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+
+  const data =
+    params.side === 'buy'
+      ? encodeFunctionData({
+          abi: CURVE_TRADE_ABI,
+          functionName: 'buy',
+          args: [params.trader, amountInRaw, minOut],
+        })
+      : encodeFunctionData({
+          abi: CURVE_TRADE_ABI,
+          functionName: 'sell',
+          args: [params.trader, amountInRaw, minOut],
+        });
+
+  return {
+    quotedOutFormatted: formatUnits(expectedOut, outDecimals),
+    minOutFormatted: formatUnits(minOut, outDecimals),
+    plan: {
+      title:
+        params.side === 'buy'
+          ? `Buy on Curve (${params.amountDecimal} input)`
+          : `Sell on Curve (${params.amountDecimal} tokens)`,
+      description: `Curve: ${curveAddr} · Slippage: ${(params.slippageBps / 100).toFixed(2)}%`,
+      to: curveAddr,
+      data,
+      value: params.side === 'buy' ? amountInRaw : 0n,
+      expectedFeeBps: params.feeBps,
+      sourceMode: 'direct-abi',
+    },
+  };
+}
+
+export async function planCurveMigration(params: {
+  caller: Address;
+  curveAddress: Address;
+  feeBps: number;
+}): Promise<TxPlan> {
+  const sdkAny = AmmoraSDK as Record<string, any>;
+  const curveAddr = (toSafeAddress(params.curveAddress) ||
+    params.curveAddress) as Address;
+  const blockNumber = await publicClient.getBlockNumber();
+
+  const fallbackData = encodeFunctionData({
+    abi: CURVE_TRADE_ABI,
+    functionName: 'migrate',
+    args: [],
+  });
+
+  if (typeof sdkAny.planMigrateAtBlock === 'function') {
+    try {
+      const migration = await sdkAny.planMigrateAtBlock({
+        publicClient,
+        curveAddress: curveAddr,
+        caller: params.caller,
+        blockNumber,
+      });
+
+      const extracted = extractTxFields(
+        migration,
+        curveAddr,
+        fallbackData,
+        0n
+      );
+
+      return {
+        title: 'Migrate Curve to Liquidity Pool (Graduation)',
+        description: `ALC Curve: ${curveAddr} · Block: ${blockNumber.toString()}`,
+        ...extracted,
+        expectedFeeBps: params.feeBps,
+        sourceMode: 'sdk',
+      };
+    } catch (err) {
+      console.warn('SDK planMigrateAtBlock fallback:', err);
+    }
+  }
+
+  return {
+    title: 'Migrate Curve to Liquidity Pool (Graduation)',
+    description: `ALC Curve: ${curveAddr} · Block: ${blockNumber.toString()}`,
+    to: curveAddr,
+    data: fallbackData,
+    value: 0n,
+    expectedFeeBps: params.feeBps,
+    sourceMode: 'direct-abi',
+  };
+}
+
+export async function executeConfirmedTx(
+  account: Address,
+  plan: TxPlan
+): Promise<{ hash: Hash; status: 'success' | 'reverted' }> {
+  if (plan.to === ZERO_ADDRESS) {
+    throw new Error(
+      'Target contract address is 0x0000...0000. Check GIWA Sepolia deployment addresses.'
+    );
+  }
+
+  await publicClient.call({
+    account,
+    to: plan.to,
+    data: plan.data,
+    value: plan.value,
+  });
+
+  const walletClient = getWalletClient();
+
+  const hash = await walletClient.sendTransaction({
+    account,
+    chain: giwaSepolia,
+    to: plan.to,
+    data: plan.data,
+    value: plan.value,
+  });
+
+  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  return {
+    hash,
+    status: receipt.status,
+  };
+}
+
+export function formatEthBalance(wei: bigint): string {
+  return Number(formatEther(wei)).toFixed(5);
+}
