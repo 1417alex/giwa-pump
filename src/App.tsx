@@ -22,7 +22,21 @@ const SUPPORTED_FEE_PRESETS = [1, 1.5, 2];
 type Tab = 'config' | 'launch' | 'trade' | 'graduation';
 
 export default function App() {
-  console.log('AMMORA_SDK_KEYS:', Object.keys(AmmoraSDK));
+  if (!(window as any).__ammoraLogged) {
+    (window as any).__ammoraLogged = true;
+    const keys = Object.keys(AmmoraSDK);
+    console.log(
+      'AMMORA_MATCHES:',
+      keys.filter((k) =>
+        /launch|catalog|deploy|giwa|registry|factory|config|curve|alc|build|plan|quote/i.test(k)
+      )
+    );
+    console.log(
+      'ALCClient proto:',
+      Object.getOwnPropertyNames((AmmoraSDK as any).ALCClient?.prototype || {})
+    );
+  }
+
   const deployment = useMemo(() => inspectAmmoraDeployment(), []);
 
   const [tab, setTab] = useState<Tab>('launch');
