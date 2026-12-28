@@ -147,7 +147,11 @@ function extractTxFields(
   return { to, data, value };
 }
 
-function findAddressDeep(obj: unknown, patterns: RegExp[], depth = 0): Address | null {
+function findAddressDeep(
+  obj: unknown,
+  patterns: RegExp[],
+  depth = 0
+): Address | null {
   if (!obj || typeof obj !== 'object' || depth > 4) return null;
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
     if (patterns.some((p) => p.test(k))) {
@@ -181,7 +185,10 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
 
   if (typeof sdkAny.getDeploymentFromCatalog === 'function' && catalogObj) {
     try {
-      const fromCat = sdkAny.getDeploymentFromCatalog(catalogObj, GIWA_CHAIN_ID);
+      const fromCat = sdkAny.getDeploymentFromCatalog(
+        catalogObj,
+        GIWA_CHAIN_ID
+      );
       if (fromCat) catalogObj = { ...catalogObj, ...fromCat };
     } catch {
       // ignore
@@ -204,7 +211,10 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
     DEFAULT_WETH;
 
   const configs: Array<{ id: string; label: string; feeBps?: number }> = [];
-  if (typeof sdkAny.ALCClient === 'function' && registryAddress !== ZERO_ADDRESS) {
+  if (
+    typeof sdkAny.ALCClient === 'function' &&
+    registryAddress !== ZERO_ADDRESS
+  ) {
     try {
       const alc = new sdkAny.ALCClient({
         publicClient,
@@ -225,7 +235,9 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
                 : undefined;
             configs.push({
               id,
-              label: `Config #${id}${feeBps !== undefined ? ` (${(feeBps / 100).toFixed(2)}%)` : ''}`,
+              label: `Config #${id}${
+                feeBps !== undefined ? ` (${(feeBps / 100).toFixed(2)}%)` : ''
+              }`,
               feeBps,
             });
           });
@@ -250,7 +262,9 @@ export async function loadPinnedDeployment(): Promise<DeploymentSummary> {
     registryAddress,
     launchFactoryAddress,
     wethAddress,
-    deploymentSourceName: catalogObj ? 'Pinned SDK Catalog (GIWA Sepolia)' : 'Env/Fallback',
+    deploymentSourceName: catalogObj
+      ? 'Pinned SDK Catalog (GIWA Sepolia)'
+      : 'Env/Fallback',
     supportedFeePercents: Array.from(feeSet).sort((a, b) => a - b),
     configs,
   };
@@ -263,13 +277,16 @@ export async function planConfigTx(params: {
   graduationTargetEth: string;
   deployment: DeploymentSummary;
 }): Promise<TxPlan> {
-  const totalSupplyRaw = parseUnits(params.totalSupplyTokens || '1000000000', LAUNCH_TOKEN_DECIMALS);
-  const graduationTargetRaw = parseUnits(params.graduationTargetEth || '2', QUOTE_WETH_DECIMALS);
+  const totalSupplyRaw = parseUnits(
+    params.totalSupplyTokens || '1000000000',
+    LAUNCH_TOKEN_DECIMALS
+  );
+  const graduationTargetRaw = parseUnits(
+    params.graduationTargetEth || '2',
+    QUOTE_WETH_DECIMALS
+  );
 
-  const candidates = [
-    'planCreateAmmoraV4Config',
-    'buildCreateAmmoraV4Config',
-  ];
+  const candidates = ['planCreateAmmoraV4Config', 'buildCreateAmmoraV4Config'];
 
   for (const fnName of candidates) {
     if (typeof sdkAny[fnName] === 'function') {
@@ -284,14 +301,22 @@ export async function planConfigTx(params: {
         partnerFeeBps: params.feeBps,
         ownerFeeBps: params.feeBps,
         tokenDecimals: LAUNCH_TOKEN_DECIMALS,
+        decimals: LAUNCH_TOKEN_DECIMALS,
+        dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
         totalSupply: totalSupplyRaw,
         graduationTarget: graduationTargetRaw,
       });
-      const extracted = extractTxFields(built, params.deployment.registryAddress, 0n);
+      const extracted = extractTxFields(
+        built,
+        params.deployment.registryAddress,
+        0n
+      );
       if (extracted) {
         return {
           title: 'Register Launchpad Config (V4)',
-          description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(2)}% · Target ${params.graduationTargetEth} WETH`,
+          description: `SDK ${fnName} · Fee ${(params.feeBps / 100).toFixed(
+            2
+          )}% · Target ${params.graduationTargetEth} WETH`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
@@ -300,7 +325,9 @@ export async function planConfigTx(params: {
     }
   }
 
-  throw new Error('SDK config planner did not return a valid transaction payload.');
+  throw new Error(
+    'SDK config planner did not return a valid transaction payload.'
+  );
 }
 
 export async function planLaunchTx(params: {
@@ -312,10 +339,35 @@ export async function planLaunchTx(params: {
   feeBps: number;
   deployment: DeploymentSummary;
 }): Promise<TxPlan> {
-  const parsedConfigId = /^\d+$/.test(params.configId.trim()) ? BigInt(params.configId.trim()) : 0n;
+  const parsedConfigId = /^\d+$/.test(params.configId.trim())
+    ? BigInt(params.configId.trim())
+    : 0n;
   const cleanName = params.name.trim();
   const cleanSymbol = params.symbol.trim().toUpperCase();
-  const cleanUri = params.metadataUri.trim() || `https://ammora.org/metadata/${cleanSymbol.toLowerCase()}.json`;
+  const cleanUri =
+    params.metadataUri.trim() ||
+    `https://ammora.org/metadata/${cleanSymbol.toLowerCase()}.json`;
+
+  const launchPayload = {
+    publicClient,
+    chainId: GIWA_CHAIN_ID,
+    creator: params.creator,
+    configId: parsedConfigId,
+    name: cleanName,
+    symbol: cleanSymbol,
+    metadataURI: cleanUri,
+    metadataUri: cleanUri,
+    tokenDecimals: LAUNCH_TOKEN_DECIMALS,
+    decimals: LAUNCH_TOKEN_DECIMALS,
+    dbcTokenDecimals: LAUNCH_TOKEN_DECIMALS,
+    launch: {
+      name: cleanName,
+      symbol: cleanSymbol,
+      metadataURI: cleanUri,
+      tokenDecimals: LAUNCH_TOKEN_DECIMALS,
+      decimals: LAUNCH_TOKEN_DECIMALS,
+    },
+  };
 
   if (typeof sdkAny.ALCClient === 'function') {
     const alc = new sdkAny.ALCClient({
@@ -325,19 +377,16 @@ export async function planLaunchTx(params: {
       factoryAddress: params.deployment.launchFactoryAddress,
     });
     if (typeof alc.planLaunchWithTokenConfig === 'function') {
-      const built = await alc.planLaunchWithTokenConfig({
-        creator: params.creator,
-        configId: parsedConfigId,
-        name: cleanName,
-        symbol: cleanSymbol,
-        metadataURI: cleanUri,
-        metadataUri: cleanUri,
-      });
-      const extracted = extractTxFields(built, params.deployment.launchFactoryAddress, 0n);
+      const built = await alc.planLaunchWithTokenConfig(launchPayload);
+      const extracted = extractTxFields(
+        built,
+        params.deployment.launchFactoryAddress,
+        0n
+      );
       if (extracted) {
         return {
           title: `Launch ${cleanName} (${cleanSymbol})`,
-          description: `ALCClient.planLaunchWithTokenConfig · Config #${parsedConfigId.toString()}`,
+          description: `ALCClient.planLaunchWithTokenConfig · Config #${parsedConfigId.toString()} · Decimals ${LAUNCH_TOKEN_DECIMALS}`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: 'sdk-plan',
@@ -346,24 +395,25 @@ export async function planLaunchTx(params: {
     }
   }
 
-  for (const fnName of ['planCreateLaunchAt', 'buildCreateAmmoraV4Launch', 'buildCreateLaunch']) {
+  for (const fnName of [
+    'planCreateLaunchAt',
+    'buildCreateAmmoraV4Launch',
+    'buildCreateLaunch',
+  ]) {
     if (typeof sdkAny[fnName] === 'function') {
       const built = await sdkAny[fnName]({
-        publicClient,
-        chainId: GIWA_CHAIN_ID,
-        creator: params.creator,
-        configId: parsedConfigId,
-        name: cleanName,
-        symbol: cleanSymbol,
-        metadataURI: cleanUri,
-        metadataUri: cleanUri,
+        ...launchPayload,
         factory: params.deployment.launchFactoryAddress,
       });
-      const extracted = extractTxFields(built, params.deployment.launchFactoryAddress, 0n);
+      const extracted = extractTxFields(
+        built,
+        params.deployment.launchFactoryAddress,
+        0n
+      );
       if (extracted) {
         return {
           title: `Launch ${cleanName} (${cleanSymbol})`,
-          description: `SDK ${fnName} · Config #${parsedConfigId.toString()}`,
+          description: `SDK ${fnName} · Config #${parsedConfigId.toString()} · Decimals ${LAUNCH_TOKEN_DECIMALS}`,
           ...extracted,
           expectedFeeBps: params.feeBps,
           sourceMode: fnName.startsWith('plan') ? 'sdk-plan' : 'sdk-build',
@@ -372,7 +422,9 @@ export async function planLaunchTx(params: {
     }
   }
 
-  throw new Error('SDK launch planner did not return a valid transaction payload.');
+  throw new Error(
+    'SDK launch planner did not return a valid transaction payload.'
+  );
 }
 
 export async function quoteAndPlanTrade(params: {
@@ -384,8 +436,10 @@ export async function quoteAndPlanTrade(params: {
   feeBps: number;
 }): Promise<{ quotedOut: string; minOut: string; plan: TxPlan }> {
   const curveAddr = params.curveAddress.trim() as Address;
-  const inDecimals = params.side === 'buy' ? QUOTE_WETH_DECIMALS : LAUNCH_TOKEN_DECIMALS;
-  const outDecimals = params.side === 'buy' ? LAUNCH_TOKEN_DECIMALS : QUOTE_WETH_DECIMALS;
+  const inDecimals =
+    params.side === 'buy' ? QUOTE_WETH_DECIMALS : LAUNCH_TOKEN_DECIMALS;
+  const outDecimals =
+    params.side === 'buy' ? LAUNCH_TOKEN_DECIMALS : QUOTE_WETH_DECIMALS;
   const amountInRaw = parseUnits(params.amountDecimal || '0', inDecimals);
 
   let expectedOut = 0n;
@@ -401,11 +455,23 @@ export async function quoteAndPlanTrade(params: {
       });
       const quote =
         params.side === 'buy'
-          ? await alc.quoteExactInput?.({ curveAddress: curveAddr, amountIn: amountInRaw, isBuy: true })
-          : await alc.quoteExactInput?.({ curveAddress: curveAddr, amountIn: amountInRaw, isBuy: false });
-      expectedOut = toSafeBigInt(quote?.amountOut ?? quote?.outputAmount ?? quote, 0n);
+          ? await alc.quoteExactInput?.({
+              curveAddress: curveAddr,
+              amountIn: amountInRaw,
+              isBuy: true,
+            })
+          : await alc.quoteExactInput?.({
+              curveAddress: curveAddr,
+              amountIn: amountInRaw,
+              isBuy: false,
+            });
+      expectedOut = toSafeBigInt(
+        quote?.amountOut ?? quote?.outputAmount ?? quote,
+        0n
+      );
 
-      const minOut = (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+      const minOut =
+        (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
       const planned = await alc.planSwapExactInput?.({
         trader: params.trader,
         recipient: params.trader,
@@ -414,7 +480,11 @@ export async function quoteAndPlanTrade(params: {
         minAmountOut: minOut,
         isBuy: params.side === 'buy',
       });
-      planFields = extractTxFields(planned, curveAddr, params.side === 'buy' ? amountInRaw : 0n);
+      planFields = extractTxFields(
+        planned,
+        curveAddr,
+        params.side === 'buy' ? amountInRaw : 0n
+      );
     } catch {
       // try standalone builders below
     }
@@ -424,14 +494,23 @@ export async function quoteAndPlanTrade(params: {
     if (params.side === 'buy') {
       if (typeof sdkAny.quoteBuyExactIn === 'function') {
         try {
-          const q = await sdkAny.quoteBuyExactIn({ publicClient, curveAddress: curveAddr, amountIn: amountInRaw });
+          const q = await sdkAny.quoteBuyExactIn({
+            publicClient,
+            curveAddress: curveAddr,
+            amountIn: amountInRaw,
+          });
           expectedOut = toSafeBigInt(q?.amountOut ?? q, 0n);
         } catch {
           // ignore
         }
       }
-      const minOut = (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
-      for (const fnName of ['planNativeCurveSwap', 'buildNativeALCBuy', 'buildBuyExactIn']) {
+      const minOut =
+        (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+      for (const fnName of [
+        'planNativeCurveSwap',
+        'buildNativeALCBuy',
+        'buildBuyExactIn',
+      ]) {
         if (typeof sdkAny[fnName] === 'function') {
           const built = await sdkAny[fnName]({
             publicClient,
@@ -453,14 +532,23 @@ export async function quoteAndPlanTrade(params: {
     } else {
       if (typeof sdkAny.quoteSellExactIn === 'function') {
         try {
-          const q = await sdkAny.quoteSellExactIn({ publicClient, curveAddress: curveAddr, amountIn: amountInRaw });
+          const q = await sdkAny.quoteSellExactIn({
+            publicClient,
+            curveAddress: curveAddr,
+            amountIn: amountInRaw,
+          });
           expectedOut = toSafeBigInt(q?.amountOut ?? q, 0n);
         } catch {
           // ignore
         }
       }
-      const minOut = (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
-      for (const fnName of ['planNativeCurveSwap', 'buildALCSellForNative', 'buildSellExactIn']) {
+      const minOut =
+        (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+      for (const fnName of [
+        'planNativeCurveSwap',
+        'buildALCSellForNative',
+        'buildSellExactIn',
+      ]) {
         if (typeof sdkAny[fnName] === 'function') {
           const built = await sdkAny[fnName]({
             publicClient,
@@ -482,16 +570,21 @@ export async function quoteAndPlanTrade(params: {
   }
 
   if (!planFields) {
-    throw new Error('SDK trade planner did not return a valid transaction payload.');
+    throw new Error(
+      'SDK trade planner did not return a valid transaction payload.'
+    );
   }
 
-  const minOut = (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
+  const minOut =
+    (expectedOut * BigInt(Math.max(0, 10000 - params.slippageBps))) / 10000n;
   return {
     quotedOut: formatUnits(expectedOut, outDecimals),
     minOut: formatUnits(minOut, outDecimals),
     plan: {
       title: `${params.side.toUpperCase()} ${params.amountDecimal} on ALC Curve`,
-      description: `Curve ${curveAddr} · Slippage ${(params.slippageBps / 100).toFixed(2)}%`,
+      description: `Curve ${curveAddr} · Slippage ${(
+        params.slippageBps / 100
+      ).toFixed(2)}%`,
       ...planFields,
       expectedFeeBps: params.feeBps,
       sourceMode,
@@ -499,23 +592,33 @@ export async function quoteAndPlanTrade(params: {
   };
 }
 
-export async function readGraduationView(curveAddress: Address): Promise<MigrationViewData> {
+export async function readGraduationView(
+  curveAddress: Address
+): Promise<MigrationViewData> {
   const curveAddr = curveAddress.trim() as Address;
   const raw: Record<string, unknown> = {};
   let progressText = 'Unable to read progress (check curve address).';
   let preflightText = 'No preflight data.';
 
   if (typeof sdkAny.ALCClient === 'function') {
-    const alc = new sdkAny.ALCClient({ publicClient, chainId: GIWA_CHAIN_ID, curveAddress: curveAddr });
+    const alc = new sdkAny.ALCClient({
+      publicClient,
+      chainId: GIWA_CHAIN_ID,
+      curveAddress: curveAddr,
+    });
     if (typeof alc.getMigrationProgress === 'function') {
       const progress = await alc.getMigrationProgress(curveAddr);
       raw.progress = progress;
-      progressText = JSON.stringify(progress, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+      progressText = JSON.stringify(progress, (_, v) =>
+        typeof v === 'bigint' ? v.toString() : v
+      );
     }
     if (typeof alc.getMigrationPreflight === 'function') {
       const preflight = await alc.getMigrationPreflight(curveAddr);
       raw.preflight = preflight;
-      preflightText = JSON.stringify(preflight, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+      preflightText = JSON.stringify(preflight, (_, v) =>
+        typeof v === 'bigint' ? v.toString() : v
+      );
     }
   }
 
@@ -530,7 +633,11 @@ export async function planGraduationTx(params: {
   const curveAddr = params.curveAddress.trim() as Address;
   const blockNumber = await publicClient.getBlockNumber();
 
-  for (const fnName of ['planMigrateAtBlock', 'buildGraduateALCSegmentedLaunchToV3', 'buildGraduateALCSegmentedV3Launch']) {
+  for (const fnName of [
+    'planMigrateAtBlock',
+    'buildGraduateALCSegmentedLaunchToV3',
+    'buildGraduateALCSegmentedV3Launch',
+  ]) {
     if (typeof sdkAny[fnName] === 'function') {
       const built = await sdkAny[fnName]({
         publicClient,
@@ -552,7 +659,9 @@ export async function planGraduationTx(params: {
     }
   }
 
-  throw new Error('SDK graduation planner did not return a valid transaction payload.');
+  throw new Error(
+    'SDK graduation planner did not return a valid transaction payload.'
+  );
 }
 
 export async function executeConfirmedTx(
@@ -560,7 +669,9 @@ export async function executeConfirmedTx(
   plan: TxPlan
 ): Promise<{ hash: Hash; status: 'success' | 'reverted' }> {
   if (plan.to === ZERO_ADDRESS) {
-    throw new Error('Target contract address is zero. Verify GIWA Sepolia pinned catalog.');
+    throw new Error(
+      'Target contract address is zero. Verify GIWA Sepolia pinned catalog.'
+    );
   }
 
   await publicClient.call({
