@@ -51,6 +51,7 @@ export default function App() {
   const [configId, setConfigId] = useState('0');
   const [totalSupply, setTotalSupply] = useState('1000000000');
   const [graduationTargetEth, setGraduationTargetEth] = useState('2');
+  const [manualFeeEth, setManualFeeEth] = useState('');
 
   // Торговля
   const [tradeSide, setTradeSide] = useState<'buy' | 'sell'>('buy');
@@ -126,6 +127,7 @@ export default function App() {
         feeBps,
         totalSupplyTokens: totalSupply,
         graduationTargetEth,
+        manualFeeEth,
         preferredConfigId: configId,
         deployment,
       });
@@ -308,6 +310,13 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              <label>Pool Creation Fee (ETH, если SDK вернул 0)</label>
+              <input
+                style={input}
+                value={manualFeeEth}
+                onChange={(e) => setManualFeeEth(e.target.value)}
+                placeholder="например 0.001"
+              />
               <label>Config ID (автоподбор при пустом/0)</label>
               <input style={input} value={configId} onChange={(e) => setConfigId(e.target.value)} />
               <label>Total Supply</label>
@@ -390,6 +399,7 @@ export default function App() {
             <div><b>Детали:</b> {preview.description}</div>
             <div><b>Контракт:</b> <code>{preview.to}</code></div>
             <div><b>Сумма ETH:</b> <code>{formatEther(preview.value)} ETH</code></div>
+            <div><b>Источник fee:</b> <code>{preview.feeSource}</code></div>
             {quoteInfo && (
               <>
                 <div><b>Ожидаемый выход:</b> {quoteInfo.quoted}</div>
